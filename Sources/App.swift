@@ -23,7 +23,7 @@ struct ClickPoint: Identifiable, Codable, Equatable {
     var number: Int
     var x: Double
     var y: Double
-    var delayMs: Double // Độ trễ sau điểm trước (trước khi bấm điểm này)
+    var delayMs: Double
 
     var position: CGPoint {
         get { CGPoint(x: x, y: y) }
@@ -35,7 +35,7 @@ struct ClickPoint: Identifiable, Codable, Equatable {
 }
 
 struct SavedPreset: Identifiable, Codable {
-    var id: Int // 1...5
+    var id: Int
     var name: String
     var urlText: String
     var points: [ClickPoint]
@@ -52,6 +52,7 @@ final class AutoClickEngine: ObservableObject {
     ]
     @Published var isRunning: Bool = false
     @Published var hideTargets: Bool = false
+    @Published var showTapDebug: Bool = true
     @Published var barCollapsed: Bool = false
     @Published var barPosition: CGPoint = CGPoint(x: 42, y: 260)
 
@@ -65,6 +66,7 @@ final class AutoClickEngine: ObservableObject {
 
     @Published var slots: [SavedPreset] = []
     @Published var lastToast: String? = nil
+    @Published var lastHitInfo: String = ""
 
     let webView: WKWebView
 
@@ -73,54 +75,173 @@ final class AutoClickEngine: ObservableObject {
     private var countdownTimer: Timer?
     private var endTime: Date?
 
-    private let slotsKey = "AutoClickWeb.SavedSlots.v2"
-    private let currentStateKey = "AutoClickWeb.CurrentState.v2"
+    private let slotsKey = "AutoClickWeb.SavedSlots.v4"
+    private let currentStateKey = "AutoClickWeb.CurrentState.v4"
+
+    static let injectedJS = """
+    (function() {
+      if (window.__autoClickReadyV4) return 'ALREADY';
+      window.__autoClickReadyV4 = true;
+
+      function showRipple(x, y, color) {
+        try {
+          const dot = document.createElement('div');
+          dot.style.position = 'fixed';
+          dot.style.left = x + 'px';
+          dot.style.top = y + 'px';
+          dot.style.width = '18px';
+          dot.style.height = '18px';
+          dot.style.marginLeft = '-9px';
+          dot.style.marginTop = '-9px';
+          dot.style.borderRadius = '50%';
+          dot.style.background = color || 'rgba(0, 255, 100, 0.85)';
+          dot.style.border = '2px solid #ffffff';
+          dot.style.boxShadow = '0 0 10px rgba(0,255,100,0.95)';
+          dot.style.zIndex = '2147483647';
+          dot.style.pointerEvents = 'none';
+          dot.style.transition = 'opacity 0.25s ease-out, transform 0.25s ease-out';
+          (document.body || document.documentElement).appendChild(dot);
+          requestAnimationFrame(function() {
+            dot.style.opacity = '0';
+            dot.style.transform = 'scale(1.6)';
+          });
+          setTimeout(function() {
+            if (dot.parentNode) dot.parentNode.removeChild(dot);
+          }, 280);
+        } catch (e) {}
+      }
+
+      function toViewportCoords(x, y, isTop) {
+        if (!isTop || !window.visualViewport) return { x: x, y: y };
+        const vv = window.visualViewport;
+        const scale = vv.scale || 1;
+        return {
+          x: x / scale + (vv.offsetLeft || 0),
+          y: y / scale + (vv.offsetTop || 0)
+        };
+      }
+
+      function fireClick(rawX, rawY, isTop, debug) {
+        const pt = toViewportCoords(rawX, rawY, isTop);
+        const vx = pt.x;
+        const vy = pt.y;
+
+        if (debug && isTop) showRipple(vx, vy, 'rgba(0, 255, 100, 0.9)');
+
+        const el = document.elementFromPoint(vx, vy);
+        if (!el) return 'NO_EL';
+
+        if (el.tagName === 'IFRAME') {
+          const rect = el.getBoundingClientRect();
+          const innerW = el.clientWidth || rect.width;
+          const innerH = el.clientHeight || rect.height;
+          const sx = rect.width > 0 ? innerW / rect.width : 1;
+          const sy = rect.height > 0 ? innerH / rect.height : 1;
+          const ix = (vx - rect.left - (el.clientLeft || 0)) * sx;
+          const iy = (vy - rect.top - (el.clientTop || 0)) * sy;
+          try {
+            el.contentWindow.postMessage({
+              type: '__AUTO_CLICK_V4__',
+              x: ix,
+              y: iy,
+              debug: !!debug
+            }, '*');
+          } catch (e) {}
+          return 'IFRAME (' + Math.round(ix) + ',' + Math.round(iy) + ')';
+        }
+
+        if (debug && !isTop) showRipple(vx, vy, 'rgba(0, 200, 255, 0.9)');
+
+        const pageX = vx + window.scrollX;
+        const pageY = vy + window.scrollY;
+        const screenX = vx + (window.screenX || 0);
+        const screenY = vy + (window.screenY || 0);
+        const opts = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: vx,
+          clientY: vy,
+          screenX: screenX,
+          screenY: screenY,
+          button: 0,
+          buttons: 1
+        };
+
+        try {
+          el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, opts, {
+            pointerId: 1,
+            pointerType: 'touch',
+            isPrimary: true
+          })));
+        } catch (e) {}
+
+        el.dispatchEvent(new MouseEvent('mousedown', opts));
+
+        try {
+          const t = new Touch({
+            identifier: Date.now() % 100000,
+            target: el,
+            clientX: vx,
+            clientY: vy,
+            pageX: pageX,
+            pageY: pageY,
+            screenX: screenX,
+            screenY: screenY
+          });
+          el.dispatchEvent(new TouchEvent('touchstart', {
+            bubbles: true,
+            cancelable: true,
+            touches: [t],
+            targetTouches: [t],
+            changedTouches: [t]
+          }));
+          el.dispatchEvent(new TouchEvent('touchend', {
+            bubbles: true,
+            cancelable: true,
+            touches: [],
+            targetTouches: [],
+            changedTouches: [t]
+          }));
+        } catch (e) {}
+
+        try {
+          el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, opts, {
+            pointerId: 1,
+            pointerType: 'touch',
+            isPrimary: true,
+            buttons: 0
+          })));
+        } catch (e) {}
+
+        el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, opts, { buttons: 0 })));
+        el.dispatchEvent(new MouseEvent('click', Object.assign({}, opts, { buttons: 0 })));
+        return 'HIT:' + el.tagName + ' (' + Math.round(vx) + ',' + Math.round(vy) + ')';
+      }
+
+      window.__triggerAutoClick = function(x, y, debug) {
+        return fireClick(x, y, true, debug);
+      };
+
+      window.addEventListener('message', function(e) {
+        if (e.data && e.data.type === '__AUTO_CLICK_V4__') {
+          fireClick(e.data.x, e.data.y, false, e.data.debug);
+        }
+      });
+      return 'OK';
+    })();
+    """
 
     init() {
         let config = WKWebViewConfiguration()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.allowsInlineMediaPlayback = true
 
-        let js = """
-        (function() {
-          if (window.__autoClickReady) return;
-          window.__autoClickReady = true;
-
-          function fireClick(x, y) {
-            const el = document.elementFromPoint(x, y);
-            if (!el) return;
-            if (el.tagName === 'IFRAME') {
-              const rect = el.getBoundingClientRect();
-              el.contentWindow.postMessage({
-                type: '__AUTO_CLICK__',
-                x: x - rect.left,
-                y: y - rect.top
-              }, '*');
-              return;
-            }
-            const opts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1 };
-            try { el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, opts, { pointerId: 1, pointerType: 'touch', isPrimary: true }))); } catch (e) {}
-            el.dispatchEvent(new MouseEvent('mousedown', opts));
-            try {
-              const t = new Touch({ identifier: Date.now(), target: el, clientX: x, clientY: y, pageX: x + window.scrollX, pageY: y + window.scrollY });
-              el.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [t], targetTouches: [t], changedTouches: [t] }));
-              el.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [t] }));
-            } catch (e) {}
-            try { el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, opts, { pointerId: 1, pointerType: 'touch', isPrimary: true, buttons: 0 }))); } catch (e) {}
-            el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, opts, { buttons: 0 })));
-            el.dispatchEvent(new MouseEvent('click', Object.assign({}, opts, { buttons: 0 })));
-          }
-
-          window.__triggerAutoClick = fireClick;
-          window.addEventListener('message', function(e) {
-            if (e.data && e.data.type === '__AUTO_CLICK__') fireClick(e.data.x, e.data.y);
-          });
-        })();
-        """
-        let script = WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        let script = WKUserScript(source: AutoClickEngine.injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
         config.userContentController.addUserScript(script)
 
         self.webView = WKWebView(frame: .zero, configuration: config)
+        self.webView.scrollView.contentInsetAdjustmentBehavior = .never
         self.webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1"
 
         loadSlots()
@@ -142,8 +263,26 @@ final class AutoClickEngine: ObservableObject {
     func click(at point: CGPoint) {
         let sx = String(format: "%.2f", point.x)
         let sy = String(format: "%.2f", point.y)
-        let js = "if (window.__triggerAutoClick) window.__triggerAutoClick(\(sx), \(sy));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        let dbg = showTapDebug ? "true" : "false"
+        let js = """
+        (function() {
+          if (!window.__triggerAutoClick) {
+            \(AutoClickEngine.injectedJS)
+          }
+          return window.__triggerAutoClick ? window.__triggerAutoClick(\(sx), \(sy), \(dbg)) : 'NO_FN';
+        })();
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, error in
+            DispatchQueue.main.async {
+                if let err = error {
+                    self?.lastHitInfo = "ERR: \(err.localizedDescription)"
+                } else if let str = result as? String {
+                    self?.lastHitInfo = str
+                } else {
+                    self?.lastHitInfo = "NIL"
+                }
+            }
+        }
     }
 
     func addPoint() {
@@ -259,7 +398,6 @@ final class AutoClickEngine: ObservableObject {
         }
     }
 
-    // MARK: - Lưu / Tải 5 bản cấu hình
     func saveToSlot(index: Int) {
         guard slots.indices.contains(index) else { return }
         slots[index].urlText = urlText
@@ -360,10 +498,11 @@ struct ContentView: View {
     @StateObject private var engine = AutoClickEngine()
     @State private var showSettings = false
     @State private var dragBarStart: CGPoint? = nil
+    @State private var draggingPointID: UUID? = nil
+    @State private var dragPointStart: CGPoint? = nil
 
     var body: some View {
         VStack(spacing: 0) {
-            // Thanh địa chỉ web
             HStack(spacing: 8) {
                 Button { engine.webView.goBack() } label: {
                     Image(systemName: "chevron.left")
@@ -385,37 +524,51 @@ struct ContentView: View {
             .padding(.vertical, 6)
             .background(Color(.systemGray6))
 
-            // Vùng Game + Điểm chạm + Thanh điều khiển nổi
+            if engine.showTapDebug && !engine.lastHitInfo.isEmpty {
+                Text(engine.lastHitInfo)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.8))
+            }
+
             GeometryReader { geo in
                 ZStack {
                     WebViewContainer(webView: engine.webView)
+                        .frame(width: geo.size.width, height: geo.size.height)
 
-                    // Các điểm chạm có tâm chữ thập + chấm đỏ nhỏ chính xác
                     if !engine.hideTargets {
                         ForEach($engine.points) { $pt in
                             TargetMarkerView(
                                 number: pt.number,
-                                delayMs: pt.delayMs,
                                 isRunning: engine.isRunning
                             )
                             .position(x: pt.x, y: pt.y)
                             .allowsHitTesting(!engine.isRunning)
                             .gesture(
-                                DragGesture(minimumDistance: 0)
+                                DragGesture(minimumDistance: 0, coordinateSpace: .named("webArea"))
                                     .onChanged { value in
-                                        let nx = min(max(0, value.location.x), geo.size.width)
-                                        let ny = min(max(0, value.location.y), geo.size.height)
-                                        pt.x = Double(nx)
-                                        pt.y = Double(ny)
+                                        if draggingPointID != pt.id {
+                                            draggingPointID = pt.id
+                                            dragPointStart = CGPoint(x: pt.x, y: pt.y)
+                                        }
+                                        if let start = dragPointStart {
+                                            let nx = min(max(0, start.x + value.translation.width), geo.size.width)
+                                            let ny = min(max(0, start.y + value.translation.height), geo.size.height)
+                                            pt.x = Double(nx)
+                                            pt.y = Double(ny)
+                                        }
                                     }
                                     .onEnded { _ in
+                                        draggingPointID = nil
+                                        dragPointStart = nil
                                         engine.saveCurrentState()
                                     }
                             )
                         }
                     }
 
-                    // Thông báo ngắn (toast)
                     if let toast = engine.lastToast {
                         VStack {
                             Text(toast)
@@ -431,11 +584,10 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                     }
 
-                    // Thanh điều khiển nổi (kéo thả + thu gọn được)
                     floatingControlBar(in: geo.size)
                         .position(engine.barPosition)
                         .gesture(
-                            DragGesture()
+                            DragGesture(coordinateSpace: .named("webArea"))
                                 .onChanged { value in
                                     if dragBarStart == nil {
                                         dragBarStart = engine.barPosition
@@ -451,6 +603,8 @@ struct ContentView: View {
                                 }
                         )
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .coordinateSpace(name: "webArea")
                 .clipped()
             }
         }
@@ -479,19 +633,16 @@ struct ContentView: View {
             }
         } else {
             VStack(spacing: 12) {
-                // Tay nắm kéo thanh điều khiển
                 Image(systemName: "line.3.horizontal")
                     .font(.caption.bold())
                     .foregroundColor(.secondary)
                     .padding(.top, 2)
 
-                // Nút Play / Pause
                 Button { engine.toggleAutoClick() } label: {
                     Image(systemName: engine.isRunning ? "pause.fill" : "play.fill")
                         .foregroundColor(engine.isRunning ? .orange : .green)
                 }
 
-                // Hiển thị đếm trực tiếp khi đang chạy
                 if engine.isRunning {
                     if engine.stopMode == .timer {
                         Text(engine.formattedTime(engine.remainingSeconds))
@@ -508,7 +659,6 @@ struct ContentView: View {
                     }
                 }
 
-                // Thêm / Bớt điểm
                 Button { engine.addPoint() } label: {
                     Image(systemName: "plus")
                 }
@@ -516,7 +666,6 @@ struct ContentView: View {
                     Image(systemName: "minus")
                 }
 
-                // Ẩn / Hiện vòng tròn bấm (vẫn hoạt động)
                 Button {
                     engine.hideTargets.toggle()
                 } label: {
@@ -524,12 +673,10 @@ struct ContentView: View {
                         .foregroundColor(engine.hideTargets ? .purple : .primary)
                 }
 
-                // Cài đặt
                 Button { showSettings = true } label: {
                     Image(systemName: "gearshape.fill")
                 }
 
-                // Thu gọn thanh điều khiển
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         engine.barCollapsed = true
@@ -556,12 +703,10 @@ struct ContentView: View {
 
 struct TargetMarkerView: View {
     let number: Int
-    let delayMs: Double
     let isRunning: Bool
 
     var body: some View {
         ZStack {
-            // Vòng tròn ngoài để dễ dùng ngón tay kéo thả
             Circle()
                 .fill(Color.blue.opacity(isRunning ? 0.08 : 0.18))
                 .frame(width: 48, height: 48)
@@ -569,7 +714,6 @@ struct TargetMarkerView: View {
                 .stroke(Color.blue.opacity(isRunning ? 0.45 : 0.9), lineWidth: 1.5)
                 .frame(width: 48, height: 48)
 
-            // Đường chữ thập chỉ đúng tâm
             Rectangle()
                 .fill(Color.white.opacity(0.85))
                 .frame(width: 18, height: 1)
@@ -577,7 +721,6 @@ struct TargetMarkerView: View {
                 .fill(Color.white.opacity(0.85))
                 .frame(width: 1, height: 18)
 
-            // Chấm nhỏ chính giữa — APP BẤM ĐÚNG VÀO TÂM CHẤM NÀY
             Circle()
                 .fill(Color.red)
                 .frame(width: 6, height: 6)
@@ -585,7 +728,6 @@ struct TargetMarkerView: View {
                     Circle().stroke(Color.white, lineWidth: 1)
                 )
 
-            // Số thứ tự lệch ở góc trên phải để không che chấm đỏ
             Text("\(number)")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(.white)
@@ -596,6 +738,7 @@ struct TargetMarkerView: View {
                 .offset(x: 20, y: -20)
         }
         .frame(width: 48, height: 48)
+        .contentShape(Circle())
     }
 }
 
@@ -606,7 +749,10 @@ struct SettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                // 1. Chế độ dừng
+                Section("Hiển thị kiểm tra") {
+                    Toggle("Hiện chấm xanh & dòng báo vị trí bấm", isOn: $engine.showTapDebug)
+                }
+
                 Section("Chế độ chạy & Dừng") {
                     Picker("Chế độ", selection: $engine.stopMode) {
                         ForEach(StopMode.allCases) { mode in
@@ -649,7 +795,6 @@ struct SettingsSheet: View {
                     }
                 }
 
-                // 2. Độ trễ riêng cho từng điểm
                 Section("Độ trễ riêng từng điểm (sau điểm trước)") {
                     ForEach($engine.points) { $pt in
                         VStack(alignment: .leading, spacing: 6) {
@@ -704,7 +849,6 @@ struct SettingsSheet: View {
                     }
                 }
 
-                // 3. Lưu / Tải 5 bản sao cấu hình
                 Section("Lưu 5 bản vị trí điểm chạm") {
                     ForEach(engine.slots.indices, id: \.self) { idx in
                         HStack(spacing: 8) {
