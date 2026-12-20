@@ -432,4 +432,329 @@ final class AutoClickEngine: ObservableObject {
             var d = ev.data;
             if (!d || d.type !== '__AUTO_CLICK_V11__') return;
             if (d.dbg) showRipple(d.x, d.y, '#00e5ff');
-            var el = document.elementFromPoint(d.x, d.y) || document.body ||
+            var el = document.elementFromPoint(d.x, d.y) || document.body || document.documentElement;
+            if (!el) return;
+            if (el.tagName === 'IFRAME') {
+                var p = mapToIframe(el, d.x, d.y);
+                try { el.contentWindow.postMessage({ type: '__AUTO_CLICK_V11__', x: p.x, y: p.y, dbg: d.dbg, full: d.full }, '*'); } catch (e) {}
+                return;
+            }
+            dispatchTap(el, d.x, d.y, d.full);
+        });
+        window.__triggerAutoClick = function(x, y, dbgNum, fullNum) {
+            var dbg = !!dbgNum, full = !!fullNum;
+            var vv = window.visualViewport;
+            var vx = vv ? (x - vv.offsetLeft) : x;
+            var vy = vv ? (y - vv.offsetTop) : y;
+            if (dbg) showRipple(vx, vy, '#00ff66');
+            var el = document.elementFromPoint(vx, vy);
+            if (!el) { if (dbg) postStatus('Miss ('+Math.round(vx)+','+Math.round(vy)+')'); return; }
+            if (el.tagName === 'IFRAME') {
+                var p = mapToIframe(el, vx, vy);
+                if (dbg) postStatus('IFRAME ('+Math.round(p.x)+','+Math.round(p.y)+')');
+                try { el.contentWindow.postMessage({ type: '__AUTO_CLICK_V11__', x: p.x, y: p.y, dbg: dbg, full: full }, '*'); } catch (e) {}
+                return;
+            }
+            if (dbg) postStatus(el.tagName+' ('+Math.round(vx)+','+Math.round(vy)+')');
+            dispatchTap(el, vx, vy, full);
+        };
+    })();
+    """
+}
+
+// MARK: - WebView
+
+struct AutoClickWebView: UIViewRepresentable {
+    @ObservedObject var engine: AutoClickEngine
+
+    func makeCoordinator() -> Coordinator { Coordinator(engine: engine) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cc = WKUserContentController()
+        cc.addUserScript(WKUserScript(source: AutoClickEngine.injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+        cc.add(context.coordinator, name: "autoClickStatus")
+
+        let cfg = WKWebViewConfiguration()
+        cfg.userContentController = cc
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = context.coordinator
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.allowsBackForwardNavigationGestures = true
+        wv.isOpaque = true
+
+        engine.webView = wv
+        if let url = URL(string: engine.urlString) { wv.load(URLRequest(url: url)) }
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        private weak var engine: AutoClickEngine?
+        init(engine: AutoClickEngine) { self.engine = engine }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            engine?.injectEngineScriptIfNeeded()
+            if let cur = webView.url?.absoluteString, !cur.isEmpty {
+                DispatchQueue.main.async { self.engine?.urlString = cur }
+            }
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "autoClickStatus", let text = message.body as? String else { return }
+            DispatchQueue.main.async { self.engine?.lastHitInfo = text }
+        }
+    }
+}
+
+// MARK: - Target Marker
+
+struct TargetMarkerView: View {
+    let number: Int
+    let isSelected: Bool
+    @Binding var point: ClickPoint
+    let onSelect: () -> Void
+    let onDragEnd: () -> Void
+    @State private var dragStart: CGPoint?
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(isSelected ? Color.yellow : Color.red, lineWidth: 1.5).frame(width: 32, height: 32)
+                .background(Circle().fill(Color.black.opacity(0.08)))
+            Rectangle().fill(Color.red.opacity(0.85)).frame(width: 10, height: 1).offset(x: -11)
+            Rectangle().fill(Color.red.opacity(0.85)).frame(width: 10, height: 1).offset(x: 11)
+            Rectangle().fill(Color.red.opacity(0.85)).frame(width: 1, height: 10).offset(y: -11)
+            Rectangle().fill(Color.red.opacity(0.85)).frame(width: 1, height: 10).offset(y: 11)
+            Circle().fill(Color.red).frame(width: 3, height: 3)
+            Text("\(number)").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
+                .frame(width: 16, height: 16).background(isSelected ? Color.orange : Color.red)
+                .clipShape(Circle()).offset(x: 16, y: -16)
+        }
+        .frame(width: 48, height: 48)
+        .contentShape(Rectangle())
+        .position(x: point.x, y: point.y)
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("webArea"))
+                .onChanged { v in
+                    if dragStart == nil { onSelect(); dragStart = CGPoint(x: point.x, y: point.y) }
+                    if let s = dragStart {
+                        point.x = max(0, s.x + v.translation.width)
+                        point.y = max(0, s.y + v.translation.height)
+                    }
+                }
+                .onEnded { _ in dragStart = nil; onDragEnd() }
+        )
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsSheetView: View {
+    @ObservedObject var engine: AutoClickEngine
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Chế độ chạm & Tốc độ")) {
+                    Picker("Chế độ chạm", selection: $engine.tapMode) {
+                        ForEach(TapEngineMode.allCases) { Text($0.title).tag($0) }
+                    }.pickerStyle(.segmented)
+                    Text(engine.tapMode == .ultraLight
+                         ? "Siêu nhẹ: giảm tải tối đa, giữ nhịp bấm đều nhất."
+                         : "Tương thích: gửi thêm sự kiện cảm ứng đầy đủ nếu nút game không nhận.")
+                        .font(.caption).foregroundColor(.secondary)
+                    Toggle("Hiện chấm debug xanh lá/xanh dương", isOn: $engine.showTapDebug)
+                }
+
+                Section(header: Text("Chế độ dừng")) {
+                    Picker("Dừng theo", selection: $engine.stopMode) {
+                        ForEach(StopMode.allCases) { Text($0.title).tag($0) }
+                    }.pickerStyle(.segmented)
+                    if engine.stopMode == .clickCount {
+                        Stepper("Giới hạn: \(engine.maxClicks) lần", value: $engine.maxClicks, in: 1...999999)
+                    } else if engine.stopMode == .timer {
+                        Stepper("Phút: \(engine.timerMinutes)", value: $engine.timerMinutes, in: 0...240)
+                        Stepper("Giây: \(engine.timerSeconds)", value: $engine.timerSeconds, in: 0...59)
+                    }
+                }
+
+                Section(header: Text("Độ trễ từng điểm (ms)")) {
+                    ForEach($engine.points) { $pt in
+                        if let idx = engine.points.firstIndex(where: { $0.id == pt.id }) {
+                            HStack(spacing: 8) {
+                                Text("Điểm \(idx + 1)").font(.subheadline.bold()).frame(width: 62, alignment: .leading)
+                                Button("−50") { engine.updateDelay(for: pt.id, delta: -50) }.buttonStyle(.bordered).controlSize(.small)
+                                TextField("ms", value: $pt.delayMs, format: .number)
+                                    .keyboardType(.decimalPad).multilineTextAlignment(.center)
+                                    .textFieldStyle(.roundedBorder).frame(width: 68)
+                                Button("+50") { engine.updateDelay(for: pt.id, delta: 50) }.buttonStyle(.bordered).controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
+                Section(header: Text("Căn chỉnh tâm (±20px) & Nhích 1px")) {
+                    HStack { Text("Offset X: \(Int(engine.offsetX)) px"); Slider(value: $engine.offsetX, in: -20...20, step: 1) }
+                    HStack { Text("Offset Y: \(Int(engine.offsetY)) px"); Slider(value: $engine.offsetY, in: -20...20, step: 1) }
+                    HStack(spacing: 12) {
+                        Text("Nhích:").font(.caption)
+                        Spacer()
+                        Button("←") { engine.nudgeSelected(dx: -1, dy: 0) }.buttonStyle(.bordered)
+                        Button("→") { engine.nudgeSelected(dx: 1, dy: 0) }.buttonStyle(.bordered)
+                        Button("↑") { engine.nudgeSelected(dx: 0, dy: -1) }.buttonStyle(.bordered)
+                        Button("↓") { engine.nudgeSelected(dx: 0, dy: 1) }.buttonStyle(.bordered)
+                    }
+                }
+
+                Section(header: Text("5 Bản lưu cấu hình")) {
+                    ForEach(0..<5, id: \.self) { i in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Bản \(i + 1)").font(.subheadline.bold())
+                                Text(engine.slots[i].map { "\($0.points.count) điểm • \($0.stopMode.title)" } ?? "Trống")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button("Lưu") { engine.saveSlot(i) }.buttonStyle(.borderedProminent).controlSize(.small)
+                            Button("Nạp") { engine.loadSlot(i); dismiss() }
+                                .buttonStyle(.bordered).controlSize(.small).disabled(engine.slots[i] == nil)
+                        }
+                    }
+                }
+
+                Section(header: Text("Bộ nhớ web")) {
+                    Button { engine.clearWebCacheKeepLogin() } label: {
+                        Label("Dọn rác web (giữ đăng nhập FB)", systemImage: "trash")
+                    }
+                    if !engine.cacheStatus.isEmpty {
+                        Text(engine.cacheStatus).font(.caption).foregroundColor(.green)
+                    }
+                }
+            }
+            .navigationTitle("Cài đặt Auto Click")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { engine.saveCurrentState(); dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Main View
+
+struct ContentView: View {
+    @StateObject private var engine = AutoClickEngine()
+    @State private var barPosition: CGPoint = CGPoint(x: 195, y: 120)
+    @State private var barDragStart: CGPoint?
+
+    var body: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button { engine.goBack() } label: { Image(systemName: "chevron.left").font(.system(size: 16, weight: .semibold)) }
+                    TextField("Nhập link game...", text: $engine.urlString)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled(true)
+                        .keyboardType(.URL).textFieldStyle(.roundedBorder).font(.system(size: 13))
+                        .onSubmit { engine.loadURL() }
+                    Button("Đi") { engine.loadURL() }.buttonStyle(.borderedProminent).controlSize(.small)
+                    Button { engine.reloadPage() } label: { Image(systemName: "arrow.clockwise") }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6).background(Color(.systemBackground))
+
+                if engine.showTapDebug {
+                    Text(engine.lastHitInfo).font(.system(size: 11, design: .monospaced)).foregroundColor(.green)
+                        .frame(maxWidth: .infinity).padding(.vertical, 2).background(Color.black)
+                }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .topLeading) {
+                        AutoClickWebView(engine: engine)
+                            .onAppear { engine.webAreaSize = geo.size }
+                            .onChange(of: geo.size) { engine.webAreaSize = $0 }
+                        if engine.showMarkers {
+                            ForEach(Array(engine.points.enumerated()), id: \.element.id) { idx, pt in
+                                TargetMarkerView(
+                                    number: idx + 1, isSelected: engine.selectedPointId == pt.id,
+                                    point: $engine.points[idx],
+                                    onSelect: { engine.selectedPointId = pt.id },
+                                    onDragEnd: { engine.saveCurrentState() }
+                                )
+                            }
+                        }
+                    }
+                    .coordinateSpace(name: "webArea")
+                }
+            }
+
+            floatingControlBar
+                .position(barPosition)
+                .gesture(
+                    DragGesture(minimumDistance: 4)
+                        .onChanged { v in
+                            if barDragStart == nil { barDragStart = barPosition }
+                            if let s = barDragStart {
+                                barPosition = CGPoint(x: max(28, s.x + v.translation.width), y: max(60, s.y + v.translation.height))
+                            }
+                        }
+                        .onEnded { _ in barDragStart = nil }
+                )
+
+            if engine.isDimmed {
+                Color.black.ignoresSafeArea()
+                    .overlay(
+                        VStack(spacing: 8) {
+                            Image(systemName: "moon.stars.fill").font(.title2).foregroundColor(.white.opacity(0.35))
+                            Text("Chạm đúp để sáng lại").font(.caption).foregroundColor(.white.opacity(0.35))
+                        }
+                    )
+                    .onTapGesture(count: 2) { engine.isDimmed = false }
+            }
+        }
+        .sheet(isPresented: $engine.showSettings) { SettingsSheetView(engine: engine) }
+    }
+
+    private var floatingControlBar: some View {
+        HStack(spacing: 10) {
+            Button { engine.toggleRun() } label: {
+                Image(systemName: engine.isRunning ? "pause.fill" : "play.fill")
+                    .font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+                    .frame(width: 34, height: 34)
+                    .background(engine.isRunning ? Color.orange : Color.green).clipShape(Circle())
+            }
+            if !engine.isBarCollapsed {
+                if engine.isRunning && engine.stopMode == .timer {
+                    Text(String(format: "%02d:%02d", engine.remainingSeconds / 60, engine.remainingSeconds % 60))
+                        .font(.system(size: 11, design: .monospaced))
+                } else if engine.isRunning && engine.stopMode == .clickCount {
+                    Text("\(engine.totalClicksDone)/\(engine.maxClicks)").font(.system(size: 11, design: .monospaced))
+                }
+                Button { engine.addPoint() } label: { Image(systemName: "plus.circle.fill").font(.system(size: 20)) }
+                Button { engine.removeLastPoint() } label: { Image(systemName: "minus.circle.fill").font(.system(size: 20)).foregroundColor(.red) }
+                Button { engine.showMarkers.toggle() } label: { Image(systemName: engine.showMarkers ? "eye" : "eye.slash.fill").font(.system(size: 18)) }
+                Button { engine.isDimmed = true } label: { Image(systemName: "moon.fill").font(.system(size: 17)).foregroundColor(.purple) }
+                Button { engine.showSettings = true } label: { Image(systemName: "gearshape.fill").font(.system(size: 18)) }
+            }
+            Button { withAnimation(.easeInOut(duration: 0.15)) { engine.isBarCollapsed.toggle() } } label: {
+                Image(systemName: engine.isBarCollapsed ? "chevron.right" : "chevron.left")
+                    .font(.system(size: 13, weight: .bold)).foregroundColor(.secondary).frame(width: 22, height: 28)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Color(.systemBackground).opacity(0.88)).cornerRadius(22)
+        .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 2)
+    }
+}
+
+@main
+struct AutoClickWebApp: App {
+    var body: some Scene {
+        WindowGroup { ContentView() }
+    }
+}
+// === HET FILE ===
