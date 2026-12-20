@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import UIKit
 
 @main
 struct AutoClickWebApp: App {
@@ -54,9 +55,13 @@ final class AutoClickEngine: ObservableObject {
     ]
     @Published var isRunning: Bool = false
     @Published var hideTargets: Bool = false
-    @Published var showTapDebug: Bool = true
+    @Published var showTapDebug: Bool = false
     @Published var barCollapsed: Bool = false
     @Published var barPosition: CGPoint = CGPoint(x: 38, y: 260)
+
+    // Tối ưu máy
+    @Published var adBlockEnabled: Bool = true
+    @Published var isScreenDimmed: Bool = false
 
     @Published var offsetX: Double = 0
     @Published var offsetY: Double = 0
@@ -79,15 +84,33 @@ final class AutoClickEngine: ObservableObject {
     private var pendingWork: DispatchWorkItem?
     private var countdownTimer: Timer?
     private var endTime: Date?
+    private var compiledRuleList: WKContentRuleList?
 
-    private let slotsKey = "AutoClickWeb.SavedSlots.v6"
-    private let currentStateKey = "AutoClickWeb.CurrentState.v6"
+    private let slotsKey = "AutoClickWeb.SavedSlots.v7"
+    private let currentStateKey = "AutoClickWeb.CurrentState.v7"
+    private let adBlockKey = "AutoClickWeb.AdBlockEnabled.v7"
+
+    static let adBlockRulesJSON = """
+    [
+      {"trigger":{"url-filter":".*doubleclick\\\\.net.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*googlesyndication\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*google-analytics\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*googletagmanager\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*adservice\\\\.google\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*scorecardresearch\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*taboola\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*outbrain\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*criteo\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*pubmatic\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*rubiconproject\\\\.com.*"},"action":{"type":"block"}}
+    ]
+    """
 
     static let injectedJS = """
     (function() {
-      if (window.__autoClickReadyV6) return 'ALREADY';
-      window.__autoClickReadyV6 = true;
-      window.__tapSeqV6 = 1;
+      if (window.__autoClickReadyV7) return 'ALREADY';
+      window.__autoClickReadyV7 = true;
+      window.__tapSeqV7 = 1;
 
       function mul2x2(m1, m2) {
         return [
@@ -119,7 +142,6 @@ final class AutoClickEngine: ObservableObject {
         return [1, 0, 0, 1];
       }
 
-      // Nhân dồn toàn bộ xoay/thu phóng CSS từ thẻ cha ngoài cùng vào tới iframe
       function getCumulativeLinearMatrix(el) {
         const chain = [];
         let node = el;
@@ -202,7 +224,7 @@ final class AutoClickEngine: ObservableObject {
 
           try {
             el.contentWindow.postMessage({
-              type: '__AUTO_CLICK_V6__',
+              type: '__AUTO_CLICK_V7__',
               x: ix,
               y: iy,
               debug: !!debug
@@ -213,7 +235,7 @@ final class AutoClickEngine: ObservableObject {
 
         if (debug && !isTop) showRipple(vx, vy, 'rgba(0, 200, 255, 0.95)');
 
-        const pid = (window.__tapSeqV6 = (window.__tapSeqV6 % 9000) + 1);
+        const pid = (window.__tapSeqV7 = (window.__tapSeqV7 % 9000) + 1);
         const pageX = vx + window.scrollX;
         const pageY = vy + window.scrollY;
         const screenX = vx + (window.screenX || 0);
@@ -293,7 +315,7 @@ final class AutoClickEngine: ObservableObject {
       };
 
       window.addEventListener('message', function(e) {
-        if (e.data && e.data.type === '__AUTO_CLICK_V6__') {
+        if (e.data && e.data.type === '__AUTO_CLICK_V7__') {
           fireClick(e.data.x, e.data.y, false, e.data.debug);
         }
       });
@@ -313,9 +335,51 @@ final class AutoClickEngine: ObservableObject {
         self.webView.scrollView.contentInsetAdjustmentBehavior = .never
         self.webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1"
 
+        if UserDefaults.standard.object(forKey: adBlockKey) != nil {
+            self.adBlockEnabled = UserDefaults.standard.bool(forKey: adBlockKey)
+        }
+
         loadSlots()
         loadCurrentState()
+        setupContentBlocker()
         loadURL(urlText)
+    }
+
+    // Bộ lọc quảng cáo/tracking gốc của WebKit (0% chạy ngầm)
+    func setupContentBlocker() {
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "AutoClickTrackerBlock",
+            encodedContentRuleList: AutoClickEngine.adBlockRulesJSON
+        ) { [weak self] ruleList, _ in
+            guard let self = self, let list = ruleList else { return }
+            DispatchQueue.main.async {
+                self.compiledRuleList = list
+                self.applyAdBlockSetting()
+            }
+        }
+    }
+
+    func applyAdBlockSetting() {
+        UserDefaults.standard.set(adBlockEnabled, forKey: adBlockKey)
+        let controller = webView.configuration.userContentController
+        controller.removeAllContentRuleLists()
+        if adBlockEnabled, let list = compiledRuleList {
+            controller.add(list)
+        }
+    }
+
+    // Xóa cache đĩa/RAM nhưng GIỮ NGUYÊN cookie đăng nhập Facebook
+    func clearWebCacheKeepLogin() {
+        let cacheTypes: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache
+        ]
+        WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) { [weak self] in
+            DispatchQueue.main.async {
+                self?.showToast("Đã dọn cache (vẫn giữ đăng nhập)")
+            }
+        }
     }
 
     func loadURL(_ raw: String) {
@@ -344,13 +408,14 @@ final class AutoClickEngine: ObservableObject {
         })();
         """
         webView.evaluateJavaScript(js) { [weak self] result, error in
+            guard let self = self, self.showTapDebug else { return }
             DispatchQueue.main.async {
                 if let err = error {
-                    self?.lastHitInfo = "ERR: \(err.localizedDescription)"
+                    self.lastHitInfo = "ERR: \(err.localizedDescription)"
                 } else if let str = result as? String {
-                    self?.lastHitInfo = str
+                    self.lastHitInfo = str
                 } else {
-                    self?.lastHitInfo = "NIL"
+                    self.lastHitInfo = "NIL"
                 }
             }
         }
@@ -396,6 +461,7 @@ final class AutoClickEngine: ObservableObject {
     func startAutoClick() {
         guard !points.isEmpty else { return }
         isRunning = true
+        UIApplication.shared.isIdleTimerDisabled = true
         currentIndex = 0
         totalClicksDone = 0
 
@@ -422,6 +488,7 @@ final class AutoClickEngine: ObservableObject {
 
     func stopAutoClick() {
         isRunning = false
+        UIApplication.shared.isIdleTimerDisabled = false
         pendingWork?.cancel()
         pendingWork = nil
         countdownTimer?.invalidate()
@@ -583,110 +650,146 @@ struct ContentView: View {
     @State private var dragPointStart: CGPoint? = nil
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button { engine.webView.goBack() } label: {
-                    Image(systemName: "chevron.left")
+        ZStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button { engine.webView.goBack() } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    Button { engine.webView.goForward() } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    TextField("Nhập URL...", text: $engine.urlText)
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .submitLabel(.go)
+                        .onSubmit { engine.loadURL(engine.urlText) }
+                    Button { engine.webView.reload() } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
-                Button { engine.webView.goForward() } label: {
-                    Image(systemName: "chevron.right")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color(.systemGray6))
+
+                if engine.showTapDebug && !engine.lastHitInfo.isEmpty {
+                    Text(engine.lastHitInfo)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.8))
                 }
-                TextField("Nhập URL...", text: $engine.urlText)
-                    .textFieldStyle(.roundedBorder)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    .submitLabel(.go)
-                    .onSubmit { engine.loadURL(engine.urlText) }
-                Button { engine.webView.reload() } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color(.systemGray6))
 
-            if engine.showTapDebug && !engine.lastHitInfo.isEmpty {
-                Text(engine.lastHitInfo)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.8))
-            }
+                GeometryReader { geo in
+                    ZStack {
+                        WebViewContainer(webView: engine.webView)
+                            .frame(width: geo.size.width, height: geo.size.height)
 
-            GeometryReader { geo in
-                ZStack {
-                    WebViewContainer(webView: engine.webView)
-                        .frame(width: geo.size.width, height: geo.size.height)
-
-                    if !engine.hideTargets {
-                        ForEach($engine.points) { $pt in
-                            TargetMarkerView(
-                                number: pt.number,
-                                isRunning: engine.isRunning
-                            )
-                            .position(x: pt.x, y: pt.y)
-                            .allowsHitTesting(!engine.isRunning)
-                            .gesture(
-                                DragGesture(minimumDistance: 0, coordinateSpace: .named("webArea"))
-                                    .onChanged { value in
-                                        if draggingPointID != pt.id {
-                                            draggingPointID = pt.id
-                                            dragPointStart = CGPoint(x: pt.x, y: pt.y)
+                        if !engine.hideTargets {
+                            ForEach($engine.points) { $pt in
+                                TargetMarkerView(
+                                    number: pt.number,
+                                    isRunning: engine.isRunning
+                                )
+                                .position(x: pt.x, y: pt.y)
+                                .allowsHitTesting(!engine.isRunning)
+                                .gesture(
+                                    DragGesture(minimumDistance: 0, coordinateSpace: .named("webArea"))
+                                        .onChanged { value in
+                                            if draggingPointID != pt.id {
+                                                draggingPointID = pt.id
+                                                dragPointStart = CGPoint(x: pt.x, y: pt.y)
+                                            }
+                                            if let start = dragPointStart {
+                                                let nx = min(max(0, start.x + value.translation.width), geo.size.width)
+                                                let ny = min(max(0, start.y + value.translation.height), geo.size.height)
+                                                pt.x = Double(nx)
+                                                pt.y = Double(ny)
+                                            }
                                         }
-                                        if let start = dragPointStart {
-                                            let nx = min(max(0, start.x + value.translation.width), geo.size.width)
-                                            let ny = min(max(0, start.y + value.translation.height), geo.size.height)
-                                            pt.x = Double(nx)
-                                            pt.y = Double(ny)
+                                        .onEnded { _ in
+                                            draggingPointID = nil
+                                            dragPointStart = nil
+                                            engine.saveCurrentState()
+                                        }
+                                )
+                            }
+                        }
+
+                        if let toast = engine.lastToast {
+                            VStack {
+                                Text(toast)
+                                    .font(.footnote.bold())
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Color.black.opacity(0.75))
+                                    .clipShape(Capsule())
+                                    .padding(.top, 12)
+                                Spacer()
+                            }
+                            .allowsHitTesting(false)
+                        }
+
+                        floatingControlBar(in: geo.size)
+                            .position(engine.barPosition)
+                            .gesture(
+                                DragGesture(coordinateSpace: .named("webArea"))
+                                    .onChanged { value in
+                                        if dragBarStart == nil {
+                                            dragBarStart = engine.barPosition
+                                        }
+                                        if let start = dragBarStart {
+                                            let nx = min(max(22, start.x + value.translation.width), geo.size.width - 22)
+                                            let ny = min(max(36, start.y + value.translation.height), geo.size.height - 36)
+                                            engine.barPosition = CGPoint(x: nx, y: ny)
                                         }
                                     }
                                     .onEnded { _ in
-                                        draggingPointID = nil
-                                        dragPointStart = nil
-                                        engine.saveCurrentState()
+                                        dragBarStart = nil
                                     }
                             )
-                        }
                     }
-
-                    if let toast = engine.lastToast {
-                        VStack {
-                            Text(toast)
-                                .font(.footnote.bold())
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color.black.opacity(0.75))
-                                .clipShape(Capsule())
-                                .padding(.top, 12)
-                            Spacer()
-                        }
-                        .allowsHitTesting(false)
-                    }
-
-                    floatingControlBar(in: geo.size)
-                        .position(engine.barPosition)
-                        .gesture(
-                            DragGesture(coordinateSpace: .named("webArea"))
-                                .onChanged { value in
-                                    if dragBarStart == nil {
-                                        dragBarStart = engine.barPosition
-                                    }
-                                    if let start = dragBarStart {
-                                        let nx = min(max(22, start.x + value.translation.width), geo.size.width - 22)
-                                        let ny = min(max(36, start.y + value.translation.height), geo.size.height - 36)
-                                        engine.barPosition = CGPoint(x: nx, y: ny)
-                                    }
-                                }
-                                .onEnded { _ in
-                                    dragBarStart = nil
-                                }
-                        )
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .coordinateSpace(name: "webArea")
+                    .clipped()
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
-                .coordinateSpace(name: "webArea")
-                .clipped()
+            }
+
+            // Lớp phủ màn đen OLED tiết kiệm pin khi treo máy
+            if engine.isScreenDimmed {
+                Color.black.opacity(0.95)
+                    .ignoresSafeArea()
+                    .overlay(
+                        VStack(spacing: 10) {
+                            Image(systemName: "moon.zzz.fill")
+                                .font(.title2)
+                                .foregroundColor(.white.opacity(0.35))
+                            if engine.isRunning {
+                                if engine.stopMode == .timer {
+                                    Text("Đang chạy • Còn \(engine.formattedTime(engine.remainingSeconds))")
+                                        .font(.caption.monospaced())
+                                        .foregroundColor(.white.opacity(0.45))
+                                } else {
+                                    Text("Đang chạy • \(engine.totalClicksDone) lần")
+                                        .font(.caption.monospaced())
+                                        .foregroundColor(.white.opacity(0.45))
+                                }
+                            } else {
+                                Text("Đang tạm dừng")
+                                    .font(.caption)
+                                    .foregroundColor(.white.opacity(0.35))
+                            }
+                            Text("Chạm đúp để mở sáng")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.28))
+                        }
+                    )
+                    .onTapGesture(count: 2) {
+                        engine.isScreenDimmed = false
+                    }
             }
         }
         .sheet(isPresented: $showSettings) {
@@ -713,7 +816,7 @@ struct ContentView: View {
                 .shadow(radius: 4)
             }
         } else {
-            VStack(spacing: 11) {
+            VStack(spacing: 10) {
                 Image(systemName: "line.3.horizontal")
                     .font(.caption2.bold())
                     .foregroundColor(.secondary)
@@ -752,6 +855,14 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: engine.hideTargets ? "eye.slash.fill" : "eye")
                         .foregroundColor(engine.hideTargets ? .purple : .primary)
+                }
+
+                // Nút màn đen tiết kiệm pin khi treo máy
+                Button {
+                    engine.isScreenDimmed = true
+                } label: {
+                    Image(systemName: "moon.fill")
+                        .foregroundColor(.indigo)
                 }
 
                 Button { showSettings = true } label: {
@@ -825,6 +936,27 @@ struct SettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Tối ưu máy & mạng (không chạy ngầm)") {
+                    Toggle("Chặn quảng cáo & tracking web", isOn: $engine.adBlockEnabled)
+                        .onChange(of: engine.adBlockEnabled) { _ in
+                            engine.applyAdBlockSetting()
+                        }
+
+                    Button {
+                        engine.clearWebCacheKeepLogin()
+                        dismiss()
+                    } label: {
+                        Label("Dọn bộ nhớ đệm web (giữ đăng nhập)", systemImage: "sparkles")
+                    }
+
+                    Button {
+                        dismiss()
+                        engine.isScreenDimmed = true
+                    } label: {
+                        Label("Bật màn hình tối treo game", systemImage: "moon.fill")
+                    }
+                }
+
                 Section("Hiển thị & Bù lệch tinh (pixel)") {
                     Toggle("Hiện chấm xanh & dòng báo vị trí bấm", isOn: $engine.showTapDebug)
 
