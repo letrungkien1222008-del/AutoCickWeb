@@ -1,573 +1,665 @@
 import SwiftUI
 import WebKit
-import UIKit
+import Combine
 
-@main
-struct AutoClickWebApp: App {
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
+// MARK: - Models
+
+enum StopMode: String, Codable, CaseIterable, Identifiable {
+    case infinite = "infinite"
+    case clickCount = "clickCount"
+    case timer = "timer"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .infinite: return "Vô hạn"
+        case .clickCount: return "Số lần"
+        case .timer: return "Hẹn giờ"
         }
     }
 }
 
-enum StopMode: String, Codable, CaseIterable, Identifiable {
-    case infinite = "Vô hạn"
-    case clickCount = "Số lần"
-    case timer = "Hẹn giờ"
-
-    var id: String { rawValue }
-}
-
 enum TapEngineMode: String, Codable, CaseIterable, Identifiable {
-    case lite = "Siêu nhẹ"
-    case full = "Tương thích"
-
+    case ultraLight = "ultraLight"
+    case compatible = "compatible"
     var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .ultraLight: return "Siêu nhẹ"
+        case .compatible: return "Tương thích"
+        }
+    }
 }
 
 struct ClickPoint: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
-    var number: Int
     var x: Double
     var y: Double
-    var delayMs: Double
-
-    var position: CGPoint {
-        get { CGPoint(x: x, y: y) }
-        set {
-            x = Double(newValue.x)
-            y = Double(newValue.y)
-        }
-    }
+    var delayMs: Double = 300
 }
 
-struct SavedPreset: Identifiable, Codable {
-    var id: Int
+struct SavedPreset: Codable, Equatable {
     var name: String
-    var urlText: String
+    var urlString: String
     var points: [ClickPoint]
     var stopMode: StopMode
     var maxClicks: Int
     var timerMinutes: Int
     var timerSeconds: Int
-    var offsetX: Double?
-    var offsetY: Double?
+    var offsetX: Double
+    var offsetY: Double
 }
 
+struct CurrentStatePayload: Codable {
+    var urlString: String
+    var points: [ClickPoint]
+    var stopMode: StopMode
+    var maxClicks: Int
+    var timerMinutes: Int
+    var timerSeconds: Int
+    var offsetX: Double
+    var offsetY: Double
+}
+
+// MARK: - Engine
+
 final class AutoClickEngine: ObservableObject {
-    @Published var urlText: String = "https://www.facebook.com"
-    @Published var points: [ClickPoint] = [
-        ClickPoint(number: 1, x: 180, y: 320, delayMs: 500)
-    ]
+    @Published var urlString: String = "https://www.facebook.com/gaming/play/"
+    @Published var points: [ClickPoint] = [ClickPoint(x: 190, y: 360, delayMs: 300)]
     @Published var isRunning: Bool = false
-    @Published var hideTargets: Bool = false
+    @Published var showMarkers: Bool = true
+    @Published var isBarCollapsed: Bool = false
+    @Published var isDimmed: Bool = false
+    @Published var showSettings: Bool = false
     @Published var showTapDebug: Bool = false
-    @Published var barCollapsed: Bool = false
-    @Published var barPosition: CGPoint = CGPoint(x: 38, y: 260)
-
-    @Published var tapMode: TapEngineMode = .lite
-    @Published var isScreenDimmed: Bool = false
-
-    @Published var offsetX: Double = 0
-    @Published var offsetY: Double = 0
+    @Published var lastHitInfo: String = "Sẵn sàng"
+    @Published var cacheStatus: String = ""
 
     @Published var stopMode: StopMode = .infinite
     @Published var maxClicks: Int = 100
     @Published var timerMinutes: Int = 5
     @Published var timerSeconds: Int = 0
-
     @Published var totalClicksDone: Int = 0
     @Published var remainingSeconds: Int = 0
 
-    @Published var slots: [SavedPreset] = []
-    @Published var lastToast: String? = nil
-    @Published var lastHitInfo: String = ""
+    @Published var offsetX: Double = 0
+    @Published var offsetY: Double = 0
+    @Published var tapMode: TapEngineMode = .ultraLight {
+        didSet {
+            UserDefaults.standard.set(tapMode.rawValue, forKey: tapModeKey)
+        }
+    }
 
-    let webView: WKWebView
+    @Published var slots: [SavedPreset?] = Array(repeating: nil, count: 5)
+    @Published var selectedPointId: UUID?
 
-    private let clickQueue = DispatchQueue(label: "autoclick.rhythm", qos: .userInteractive)
-    private var nextFireTime: DispatchTime = .now()
-    private var internalClicksDone: Int = 0
-    private var currentIndex: Int = 0
-    private var pendingWork: DispatchWorkItem?
-    private var countdownTimer: Timer?
-    private var endTime: Date?
+    weak var webView: WKWebView?
+    var webAreaSize: CGSize = .zero
 
     private let slotsKey = "AutoClickWeb.SavedSlots.v7"
     private let currentStateKey = "AutoClickWeb.CurrentState.v7"
     private let tapModeKey = "AutoClickWeb.TapMode.v10"
 
-    static let injectedJS = """
-    (function() {
-      if (window.__autoClickReadyV11) return 'ALREADY';
-      window.__autoClickReadyV11 = true;
-      window.__tapSeqV11 = 1;
-
-      let cachedIframe = null;
-      let cachedInfo = null;
-      let cachedAt = 0;
-
-      function invalidateCache() {
-        cachedIframe = null;
-        cachedInfo = null;
-        cachedAt = 0;
-      }
-      window.addEventListener('resize', invalidateCache, { passive: true });
-      window.addEventListener('scroll', invalidateCache, { passive: true });
-
-      function mul2x2(m1, m2) {
-        return [
-          m1[0]*m2[0] + m1[2]*m2[1],
-          m1[1]*m2[0] + m1[3]*m2[1],
-          m1[0]*m2[2] + m1[2]*m2[3],
-          m1[1]*m2[2] + m1[3]*m2[3]
-        ];
-      }
-
-      function inv2x2(m) {
-        const det = m[0]*m[3] - m[1]*m[2];
-        if (Math.abs(det) < 1e-8) return [1, 0, 0, 1];
-        return [m[3]/det, -m[1]/det, -m[2]/det, m[0]/det];
-      }
-
-      function parseTransform(str) {
-        if (!str || str === 'none') return [1, 0, 0, 1];
-        const m = str.match(/matrix\\(([^)]+)\\)/);
-        if (m) {
-          const p = m[1].split(',').map(Number);
-          return [p[0], p[1], p[2], p[3]];
-        }
-        const m3 = str.match(/matrix3d\\(([^)]+)\\)/);
-        if (m3) {
-          const p = m3[1].split(',').map(Number);
-          return [p[0], p[1], p[4], p[5]];
-        }
-        return [1, 0, 0, 1];
-      }
-
-      function getIframeInfo(el) {
-        const now = Date.now();
-        if (cachedIframe === el && cachedInfo && (now - cachedAt) < 10000) {
-          return cachedInfo;
-        }
-        const chain = [];
-        let node = el;
-        while (node && node.nodeType === 1) {
-          const t = window.getComputedStyle(node).transform;
-          if (t && t !== 'none') chain.push(parseTransform(t));
-          node = node.parentElement;
-        }
-        let mat = [1, 0, 0, 1];
-        for (let i = chain.length - 1; i >= 0; i--) mat = mul2x2(mat, chain[i]);
-        const rect = el.getBoundingClientRect();
-        cachedIframe = el;
-        cachedInfo = {
-          cx: rect.left + rect.width / 2,
-          cy: rect.top + rect.height / 2,
-          hw: (el.clientWidth || rect.width) / 2,
-          hh: (el.clientHeight || rect.height) / 2,
-          inv: inv2x2(mat)
-        };
-        cachedAt = now;
-        return cachedInfo;
-      }
-
-      function showRipple(x, y, color) {
-        try {
-          const dot = document.createElement('div');
-          dot.style.position = 'fixed';
-          dot.style.left = x + 'px';
-          dot.style.top = y + 'px';
-          dot.style.width = '8px';
-          dot.style.height = '8px';
-          dot.style.marginLeft = '-4px';
-          dot.style.marginTop = '-4px';
-          dot.style.borderRadius = '50%';
-          dot.style.background = color || 'rgba(0, 255, 100, 0.95)';
-          dot.style.border = '1px solid #ffffff';
-          dot.style.zIndex = '2147483647';
-          dot.style.pointerEvents = 'none';
-          (document.body || document.documentElement).appendChild(dot);
-          setTimeout(function() {
-            if (dot.parentNode) dot.parentNode.removeChild(dot);
-          }, 180);
-        } catch (e) {}
-      }
-
-      function toViewportCoords(x, y, isTop) {
-        if (!isTop || !window.visualViewport) return { x: x, y: y };
-        const vv = window.visualViewport;
-        const scale = vv.scale || 1;
-        const ox = vv.offsetLeft || 0;
-        const oy = vv.offsetTop || 0;
-        if (Math.abs(scale - 1) <= 0.01 && Math.abs(ox) <= 0.5 && Math.abs(oy) <= 0.5) {
-          return { x: x, y: y };
-        }
-        return { x: x / scale + ox, y: y / scale + oy };
-      }
-
-      function fireClick(rawX, rawY, isTop, debug, fullMode) {
-        const pt = toViewportCoords(rawX, rawY, isTop);
-        const vx = pt.x;
-        const vy = pt.y;
-
-        if (debug && isTop) showRipple(vx, vy, 'rgba(0, 255, 100, 0.95)');
-
-        const el = document.elementFromPoint(vx, vy);
-        if (!el) return 'NO_EL';
-
-        if (el.tagName === 'IFRAME') {
-          const info = getIframeInfo(el);
-          const dx = vx - info.cx;
-          const dy = vy - info.cy;
-          const ix = info.hw + info.inv[0]*dx + info.inv[2]*dy;
-          const iy = info.hh + info.inv[1]*dx + info.inv[3]*dy;
-          el.contentWindow.postMessage({
-            type: '__AUTO_CLICK_V11__',
-            x: ix,
-            y: iy,
-            d: debug ? 1 : 0,
-            f: fullMode ? 1 : 0
-          }, '*');
-          return debug ? ('IFRAME (' + Math.round(ix) + ',' + Math.round(iy) + ')') : 'OK';
-        }
-
-        if (debug && !isTop) showRipple(vx, vy, 'rgba(0, 200, 255, 0.95)');
-
-        const pid = (window.__tapSeqV11 = (window.__tapSeqV11 % 9000) + 1);
-
-        if (!fullMode) {
-          el.dispatchEvent(new PointerEvent('pointerdown', {
-            bubbles: true, cancelable: true, view: window,
-            clientX: vx, clientY: vy, button: 0, buttons: 1,
-            pointerId: pid, pointerType: 'touch', isPrimary: true
-          }));
-          setTimeout(function() {
-            el.dispatchEvent(new PointerEvent('pointerup', {
-              bubbles: true, cancelable: true, view: window,
-              clientX: vx, clientY: vy, button: 0, buttons: 0,
-              pointerId: pid, pointerType: 'touch', isPrimary: true
-            }));
-            el.dispatchEvent(new MouseEvent('click', {
-              bubbles: true, cancelable: true, view: window,
-              clientX: vx, clientY: vy, button: 0, buttons: 0
-            }));
-          }, 35);
-          return debug ? ('LITE:' + el.tagName) : 'OK';
-        }
-
-        el.dispatchEvent(new PointerEvent('pointerdown', {
-          bubbles: true, cancelable: true, view: window,
-          clientX: vx, clientY: vy, button: 0, buttons: 1,
-          pointerId: pid, pointerType: 'touch', isPrimary: true
-        }));
-        el.dispatchEvent(new MouseEvent('mousedown', {
-          bubbles: true, cancelable: true, view: window,
-          clientX: vx, clientY: vy, button: 0, buttons: 1
-        }));
-        let touchObj = null;
-        try {
-          touchObj = new Touch({
-            identifier: pid, target: el, clientX: vx, clientY: vy,
-            pageX: vx + window.scrollX, pageY: vy + window.scrollY
-          });
-          el.dispatchEvent(new TouchEvent('touchstart', {
-            bubbles: true, cancelable: true,
-            touches: [touchObj], targetTouches: [touchObj], changedTouches: [touchObj]
-          }));
-        } catch (e) {}
-
-        setTimeout(function() {
-          if (touchObj) {
-            try {
-              el.dispatchEvent(new TouchEvent('touchend', {
-                bubbles: true, cancelable: true,
-                touches: [], targetTouches: [], changedTouches: [touchObj]
-              }));
-            } catch (e) {}
-          }
-          el.dispatchEvent(new PointerEvent('pointerup', {
-            bubbles: true, cancelable: true, view: window,
-            clientX: vx, clientY: vy, button: 0, buttons: 0,
-            pointerId: pid, pointerType: 'touch', isPrimary: true
-          }));
-          el.dispatchEvent(new MouseEvent('mouseup', {
-            bubbles: true, cancelable: true, view: window,
-            clientX: vx, clientY: vy, button: 0, buttons: 0
-          }));
-          el.dispatchEvent(new MouseEvent('click', {
-            bubbles: true, cancelable: true, view: window,
-            clientX: vx, clientY: vy, button: 0, buttons: 0
-          }));
-        }, 35);
-        return debug ? ('FULL:' + el.tagName) : 'OK';
-      }
-
-      window.__triggerAutoClick = function(x, y, debug, fullMode) {
-        return fireClick(x, y, true, !!debug, !!fullMode);
-      };
-
-      window.addEventListener('message', function(e) {
-        if (e.data && e.data.type === '__AUTO_CLICK_V11__') {
-          fireClick(e.data.x, e.data.y, false, e.data.d === 1, e.data.f === 1);
-        }
-      });
-      return 'OK';
-    })();
-    """
+    private let rhythmQueue = DispatchQueue(label: "autoclick.rhythm", qos: .userInteractive)
+    private var rhythmToken: Int = 0
+    private var runActive: Bool = false
+    private var internalClicksDone: Int = 0
+    private var pointIndex: Int = 0
+    private var nextFireTime: DispatchTime = .now()
+    private var countdownTimer: Timer?
 
     init() {
-        let config = WKWebViewConfiguration()
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        config.allowsInlineMediaPlayback = true
-
-        let script = WKUserScript(source: AutoClickEngine.injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
-        config.userContentController.addUserScript(script)
-
-        self.webView = WKWebView(frame: .zero, configuration: config)
-        self.webView.scrollView.contentInsetAdjustmentBehavior = .never
-        self.webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1"
-
-        if let rawMode = UserDefaults.standard.string(forKey: tapModeKey),
-           let mode = TapEngineMode(rawValue: rawMode) {
-            self.tapMode = mode
-        }
-
+        loadTapMode()
         loadSlots()
         loadCurrentState()
-        loadURL(urlText)
+        if selectedPointId == nil {
+            selectedPointId = points.first?.id
+        }
     }
 
-    func saveTapMode() {
-        UserDefaults.standard.set(tapMode.rawValue, forKey: tapModeKey)
+    // MARK: - Controls
+
+    func loadURL() {
+        var trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !trimmed.lowercased().hasPrefix("http://") && !trimmed.lowercased().hasPrefix("https://") {
+            trimmed = "https://" + trimmed
+        }
+        urlString = trimmed
+        guard let url = URL(string: trimmed) else { return }
+        webView?.load(URLRequest(url: url))
+        saveCurrentState()
+    }
+
+    func reloadPage() {
+        webView?.reload()
+    }
+
+    func goBack() {
+        if webView?.canGoBack == true {
+            webView?.goBack()
+        }
+    }
+
+    func addPoint() {
+        let baseX = webAreaSize.width > 40 ? webAreaSize.width / 2 : 190
+        let baseY = webAreaSize.height > 40 ? webAreaSize.height / 2 : 360
+        let shift = Double((points.count % 6) * 22)
+        let newPoint = ClickPoint(
+            x: min(max(24, baseX + shift - 44), max(40, Double(webAreaSize.width) - 24)),
+            y: min(max(24, baseY + shift - 44), max(40, Double(webAreaSize.height) - 24)),
+            delayMs: points.last?.delayMs ?? 300
+        )
+        points.append(newPoint)
+        selectedPointId = newPoint.id
+        saveCurrentState()
+    }
+
+    func removeLastPoint() {
+        guard !points.isEmpty else { return }
+        let removed = points.removeLast()
+        if selectedPointId == removed.id {
+            selectedPointId = points.last?.id
+        }
+        if points.isEmpty && isRunning {
+            stop()
+        }
+        saveCurrentState()
+    }
+
+    func nudgeSelected(dx: Double, dy: Double) {
+        guard let id = selectedPointId,
+              let idx = points.firstIndex(where: { $0.id == id }) else { return }
+        points[idx].x = max(0, points[idx].x + dx)
+        points[idx].y = max(0, points[idx].y + dy)
+        saveCurrentState()
+    }
+
+    func updateDelay(for id: UUID, delta: Double) {
+        guard let idx = points.firstIndex(where: { $0.id == id }) else { return }
+        points[idx].delayMs = max(60, min(60000, points[idx].delayMs + delta))
+        saveCurrentState()
+    }
+
+    func toggleRun() {
+        if isRunning {
+            stop()
+        } else {
+            start()
+        }
+    }
+
+    func start() {
+        guard !points.isEmpty else { return }
+        saveCurrentState()
+        rhythmToken += 1
+        let token = rhythmToken
+
+        internalClicksDone = 0
+        totalClicksDone = 0
+        pointIndex = 0
+        runActive = true
+        isRunning = true
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        // Snapshot config for lock-free high-priority loop
+        let snapshotPoints = points
+        let snapshotMode = stopMode
+        let snapshotMaxClicks = max(1, maxClicks)
+        let snapshotOffX = offsetX
+        let snapshotOffY = offsetY
+        let snapshotDebug = showTapDebug
+        let snapshotFull = (tapMode == .compatible)
+
+        countdownTimer?.invalidate()
+        if stopMode == .timer {
+            let totalSec = max(1, timerMinutes * 60 + timerSeconds)
+            remainingSeconds = totalSec
+            countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
+                guard let self = self, self.isRunning else {
+                    t.invalidate()
+                    return
+                }
+                if self.remainingSeconds <= 1 {
+                    self.remainingSeconds = 0
+                    self.stop()
+                } else {
+                    self.remainingSeconds -= 1
+                }
+            }
+        } else {
+            remainingSeconds = 0
+        }
+
+        nextFireTime = DispatchTime.now()
+        scheduleNextStep(
+            token: token,
+            snapshotPoints: snapshotPoints,
+            snapshotMode: snapshotMode,
+            snapshotMaxClicks: snapshotMaxClicks,
+            snapshotOffX: snapshotOffX,
+            snapshotOffY: snapshotOffY,
+            snapshotDebug: snapshotDebug,
+            snapshotFull: snapshotFull
+        )
+    }
+
+    func stop() {
+        rhythmToken += 1
+        runActive = false
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        if Thread.isMainThread {
+            isRunning = false
+            isDimmed = false
+            UIApplication.shared.isIdleTimerDisabled = false
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.isRunning = false
+                self?.isDimmed = false
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+    }
+
+    private func scheduleNextStep(
+        token: Int,
+        snapshotPoints: [ClickPoint],
+        snapshotMode: StopMode,
+        snapshotMaxClicks: Int,
+        snapshotOffX: Double,
+        snapshotOffY: Double,
+        snapshotDebug: Bool,
+        snapshotFull: Bool
+    ) {
+        guard runActive, token == rhythmToken, !snapshotPoints.isEmpty else { return }
+
+        let idx = pointIndex % snapshotPoints.count
+        let pt = snapshotPoints[idx]
+        let delaySec = max(0.06, pt.delayMs / 1000.0)
+        let tx = pt.x + snapshotOffX
+        let ty = pt.y + snapshotOffY
+
+        let dbgFlag = snapshotDebug ? "1" : "0"
+        let fullFlag = snapshotFull ? "1" : "0"
+        let jsCall = String(format: "window.__triggerAutoClick&&window.__triggerAutoClick(%.1f,%.1f,%@,%@)", tx, ty, dbgFlag, fullFlag)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.runActive, token == self.rhythmToken else { return }
+            self.webView?.evaluateJavaScript(jsCall, completionHandler: nil)
+            if snapshotMode == .clickCount {
+                self.internalClicksDone += 1
+                self.totalClicksDone = self.internalClicksDone
+                if self.internalClicksDone >= snapshotMaxClicks {
+                    self.stop()
+                }
+            }
+        }
+
+        pointIndex = (idx + 1) % snapshotPoints.count
+        let now = DispatchTime.now()
+        let next = nextFireTime + delaySec
+        nextFireTime = next > now ? next : now + delaySec
+
+        rhythmQueue.asyncAfter(deadline: nextFireTime) { [weak self] in
+            self?.scheduleNextStep(
+                token: token,
+                snapshotPoints: snapshotPoints,
+                snapshotMode: snapshotMode,
+                snapshotMaxClicks: snapshotMaxClicks,
+                snapshotOffX: snapshotOffX,
+                snapshotOffY: snapshotOffY,
+                snapshotDebug: snapshotDebug,
+                snapshotFull: snapshotFull
+            )
+        }
+    }
+
+    func injectEngineScriptIfNeeded() {
+        webView?.evaluateJavaScript(Self.injectedJS, completionHandler: nil)
     }
 
     func clearWebCacheKeepLogin() {
+        let store = WKWebsiteDataStore.default()
         let cacheTypes: Set<String> = [
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeMemoryCache,
             WKWebsiteDataTypeOfflineWebApplicationCache
         ]
-        WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) { [weak self] in
+        store.removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) { [weak self] in
             DispatchQueue.main.async {
-                self?.showToast("Đã dọn cache (vẫn giữ đăng nhập)")
-            }
-        }
-    }
-
-    func loadURL(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let formatted = trimmed.hasPrefix("http") ? trimmed : "https://\(trimmed)"
-        urlText = formatted
-        if let url = URL(string: formatted) {
-            webView.load(URLRequest(url: url))
-        }
-        saveCurrentState()
-    }
-
-    func click(at point: CGPoint) {
-        let tx = point.x + CGFloat(offsetX)
-        let ty = point.y + CGFloat(offsetY)
-        let sx = String(format: "%.2f", tx)
-        let sy = String(format: "%.2f", ty)
-        let dbg = showTapDebug ? "1" : "0"
-        let full = tapMode == .full ? "1" : "0"
-        let js = "window.__triggerAutoClick&&window.__triggerAutoClick(\(sx),\(sy),\(dbg),\(full))"
-        if showTapDebug {
-            webView.evaluateJavaScript(js) { [weak self] result, error in
-                guard let self = self, self.showTapDebug else { return }
-                DispatchQueue.main.async {
-                    if let err = error {
-                        self.lastHitInfo = "ERR: \(err.localizedDescription)"
-                    } else if let str = result as? String {
-                        self.lastHitInfo = str
-                    }
+                self?.cacheStatus = "Đã dọn bộ nhớ đệm (vẫn giữ đăng nhập FB)"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                    self?.cacheStatus = ""
                 }
             }
-        } else {
-            webView.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
-    func addPoint() {
-        let nextNum = points.count + 1
-        let newY = min(560.0, 220.0 + Double(nextNum * 32))
-        let newX = min(320.0, 150.0 + Double((nextNum % 4) * 24))
-        let defaultDelay = points.last?.delayMs ?? 500
-        points.append(ClickPoint(number: nextNum, x: newX, y: newY, delayMs: defaultDelay))
+    // MARK: - Persistence (5 Slots)
+
+    func saveSlot(_ index: Int) {
+        guard (0..<5).contains(index) else { return }
+        slots[index] = SavedPreset(
+            name: "Bản \(index + 1)",
+            urlString: urlString,
+            points: points,
+            stopMode: stopMode,
+            maxClicks: maxClicks,
+            timerMinutes: timerMinutes,
+            timerSeconds: timerSeconds,
+            offsetX: offsetX,
+            offsetY: offsetY
+        )
+        if let data = try? JSONEncoder().encode(slots) {
+            UserDefaults.standard.set(data, forKey: slotsKey)
+        }
         saveCurrentState()
     }
 
-    func removeLastPoint() {
-        guard points.count > 1 else { return }
-        points.removeLast()
-        renumberPoints()
-        saveCurrentState()
-    }
-
-    func removePoint(id: UUID) {
-        guard points.count > 1 else { return }
-        points.removeAll { $0.id == id }
-        renumberPoints()
-        saveCurrentState()
-    }
-
-    private func renumberPoints() {
-        for i in points.indices {
-            points[i].number = i + 1
-        }
-    }
-
-    func toggleAutoClick() {
-        if isRunning {
-            stopAutoClick()
-        } else {
-            startAutoClick()
-        }
-    }
-
-    func startAutoClick() {
-        guard !points.isEmpty else { return }
-        isRunning = true
-        UIApplication.shared.isIdleTimerDisabled = true
-        currentIndex = 0
-        internalClicksDone = 0
-        totalClicksDone = 0
-        nextFireTime = .now()
-
-        if stopMode == .timer {
-            let totalSec = max(1, timerMinutes * 60 + timerSeconds)
-            remainingSeconds = totalSec
-            endTime = Date().addingTimeInterval(TimeInterval(totalSec))
-            countdownTimer?.invalidate()
-            countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                guard let self = self, self.isRunning, let end = self.endTime else { return }
-                let left = max(0, Int(ceil(end.timeIntervalSinceNow)))
-                self.remainingSeconds = left
-                if left <= 0 {
-                    self.stopAutoClick()
-                }
-            }
-        } else {
-            endTime = nil
-            remainingSeconds = 0
-        }
-
-        scheduleNextClick()
-    }
-
-    func stopAutoClick() {
-        isRunning = false
-        totalClicksDone = internalClicksDone
-        UIApplication.shared.isIdleTimerDisabled = false
-        pendingWork?.cancel()
-        pendingWork = nil
-        countdownTimer?.invalidate()
-        countdownTimer = nil
-        endTime = nil
-    }
-
-    private func scheduleNextClick() {
-        guard isRunning, !points.isEmpty else { return }
-        let idx = currentIndex % points.count
-        let delaySec = max(0.06, points[idx].delayMs / 1000.0)
-
-        let now = DispatchTime.now()
-        let target = nextFireTime + delaySec
-        nextFireTime = target > now ? target : now
-
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                guard self.isRunning, !self.points.isEmpty else { return }
-                let targetIdx = self.currentIndex % self.points.count
-                let pt = self.points[targetIdx]
-
-                self.click(at: pt.position)
-                self.internalClicksDone += 1
-                self.currentIndex += 1
-
-                if self.stopMode == .clickCount {
-                    self.totalClicksDone = self.internalClicksDone
-                    if self.internalClicksDone >= max(1, self.maxClicks) {
-                        self.stopAutoClick()
-                        self.showToast("Đã bấm đủ \(self.internalClicksDone) lần")
-                        return
-                    }
-                } else if self.stopMode == .timer, let end = self.endTime, Date() >= end {
-                    self.stopAutoClick()
-                    self.showToast("Đã hết giờ hẹn")
-                    return
-                }
-
-                self.scheduleNextClick()
-            }
-        }
-        pendingWork = work
-        clickQueue.asyncAfter(deadline: nextFireTime, execute: work)
-    }
-
-    func showToast(_ text: String) {
-        lastToast = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            if self?.lastToast == text {
-                self?.lastToast = nil
-            }
-        }
-    }
-
-    func saveToSlot(index: Int) {
-        guard slots.indices.contains(index) else { return }
-        slots[index].urlText = urlText
-        slots[index].points = points
-        slots[index].stopMode = stopMode
-        slots[index].maxClicks = maxClicks
-        slots[index].timerMinutes = timerMinutes
-        slots[index].timerSeconds = timerSeconds
-        slots[index].offsetX = offsetX
-        slots[index].offsetY = offsetY
-        persistSlots()
-        saveCurrentState()
-        showToast("Đã lưu vào \(slots[index].name)")
-    }
-
-    func loadFromSlot(index: Int) {
-        guard slots.indices.contains(index) else { return }
-        let preset = slots[index]
-        guard !preset.points.isEmpty else {
-            showToast("\(preset.name) đang trống")
-            return
-        }
-        stopAutoClick()
-        points = preset.points
+    func loadSlot(_ index: Int) {
+        guard (0..<5).contains(index), let preset = slots[index] else { return }
+        if isRunning { stop() }
+        urlString = preset.urlString
+        points = preset.points.isEmpty ? [ClickPoint(x: 190, y: 360, delayMs: 300)] : preset.points
+        selectedPointId = points.first?.id
         stopMode = preset.stopMode
         maxClicks = preset.maxClicks
         timerMinutes = preset.timerMinutes
         timerSeconds = preset.timerSeconds
-        offsetX = preset.offsetX ?? 0
-        offsetY = preset.offsetY ?? 0
-        if !preset.urlText.isEmpty && preset.urlText != urlText {
-            loadURL(preset.urlText)
-        }
+        offsetX = preset.offsetX
+        offsetY = preset.offsetY
         saveCurrentState()
-        showToast("Đã tải \(preset.name)")
     }
 
-    func persistSlots() {
-        if let data = try? JSONEncoder().encode(slots) {
-            UserDefaults.standard.set(data, forKey: slotsKey)
+    func saveCurrentState() {
+        let payload = CurrentStatePayload(
+            urlString: urlString,
+            points: points,
+            stopMode: stopMode,
+            maxClicks: maxClicks,
+            timerMinutes: timerMinutes,
+            timerSeconds: timerSeconds,
+            offsetX: offsetX,
+            offsetY: offsetY
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            UserDefaults.standard.set(data, forKey: currentStateKey)
         }
+    }
+
+    private func loadCurrentState() {
+        guard let data = UserDefaults.standard.data(forKey: currentStateKey),
+              let payload = try? JSONDecoder().decode(CurrentStatePayload.self, from: data) else { return }
+        urlString = payload.urlString
+        points = payload.points.isEmpty ? [ClickPoint(x: 190, y: 360, delayMs: 300)] : payload.points
+        stopMode = payload.stopMode
+        maxClicks = payload.maxClicks
+        timerMinutes = payload.timerMinutes
+        timerSeconds = payload.timerSeconds
+        offsetX = payload.offsetX
+        offsetY = payload.offsetY
     }
 
     private func loadSlots() {
-        if let data = UserDefaults.standard.data(forKey: slotsKey),
-           let decoded = try? JSONDecoder().decode([SavedPreset].self, from: data),
-           decoded.count == 5 {
-            slots = decoded
-        } else {
-            slots = (1...5).map { i in
-                SavedPreset(
-                    id: i,
-                    name: "Bản \(i)",
+        guard let data = UserDefaults.standard.data(forKey: slotsKey),
+              let decoded = try? JSONDecoder().decode([SavedPreset?].self, from: data),
+              decoded.count == 5 else { return }
+        slots = decoded
+    }
+
+    private func loadTapMode() {
+        if let raw = UserDefaults.standard.string(forKey: tapModeKey),
+           let mode = TapEngineMode(rawValue: raw) {
+            tapMode = mode
+        }
+    }
+
+    // MARK: - Injected JS Engine (v11)
+
+    static let injectedJS: String = """
+    (function() {
+        if (window.__autoClickReadyV11) return;
+        window.__autoClickReadyV11 = true;
+        window.__tapSeqV11 = 1;
+
+        var cacheMap = new WeakMap();
+        var cacheTTL = 10000;
+        var clearCache = function() { cacheMap = new WeakMap(); };
+        window.addEventListener('resize', clearCache, { passive: true });
+        window.addEventListener('scroll', clearCache, { passive: true, capture: true });
+
+        function mul2x2(A, B) {
+            return [
+                A[0]*B[0] + A[2]*B[1],
+                A[1]*B[0] + A[3]*B[1],
+                A[0]*B[2] + A[2]*B[3],
+                A[1]*B[2] + A[3]*B[3]
+            ];
+        }
+
+        function inv2x2(M) {
+            var det = M[0]*M[3] - M[1]*M[2];
+            if (Math.abs(det) < 1e-6) return [1, 0, 0, 1];
+            return [M[3]/det, -M[1]/det, -M[2]/det, M[0]/det];
+        }
+
+        function parseTransform(t) {
+            if (!t || t === 'none') return [1, 0, 0, 1];
+            var m = t.match(/matrix\\(([^)]+)\\)/);
+            if (m) {
+                var p = m[1].split(',').map(parseFloat);
+                if (p.length >= 4) return [p[0], p[1], p[2], p[3]];
+            }
+            return [1, 0, 0, 1];
+        }
+
+        function getCumulativeLinearMatrix(el) {
+            var now = Date.now();
+            var cached = cacheMap.get(el);
+            if (cached && (now - cached.ts) < cacheTTL) return cached;
+
+            var M = [1, 0, 0, 1];
+            var cur = el;
+            while (cur && cur !== document.documentElement) {
+                var st = window.getComputedStyle(cur);
+                M = mul2x2(parseTransform(st.transform), M);
+                cur = cur.parentElement;
+            }
+            var rect = el.getBoundingClientRect();
+            var res = {
+                inv: inv2x2(M),
+                cx: rect.left + rect.width / 2,
+                cy: rect.top + rect.height / 2,
+                w: el.clientWidth || rect.width,
+                h: el.clientHeight || rect.height,
+                ts: now
+            };
+            cacheMap.set(el, res);
+            return res;
+        }
+
+        function showRipple(x, y, color) {
+            var d = document.createElement('div');
+            d.style.cssText = 'position:fixed;left:' + (x-4) + 'px;top:' + (y-4) +
+                'px;width:8px;height:8px;border-radius:50%;background:' + color +
+                ';pointer-events:none;z-index:2147483647;opacity:0.9;transition:opacity 0.25s ease-out;';
+            (document.body || document.documentElement).appendChild(d);
+            setTimeout(function() { d.style.opacity = '0'; setTimeout(function() { d.remove(); }, 260); }, 80);
+        }
+
+        function dispatchTap(target, x, y, full) {
+            var pid = (window.__tapSeqV11 = (window.__tapSeqV11 % 100000) + 1);
+            var base = {
+                bubbles: true, cancelable: true, view: window,
+                clientX: x, clientY: y, screenX: x, screenY: y,
+                pointerId: pid, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1
+            };
+
+            try {
+                target.dispatchEvent(new PointerEvent('pointerdown', base));
+            } catch (e) {}
+
+            if (full) {
+                try {
+                    target.dispatchEvent(new MouseEvent('mousedown', {
+                        bubbles: true, cancelable: true, view: window,
+                        clientX: x, clientY: y, button: 0, buttons: 1
+                    }));
+                } catch (e) {}
+                try {
+                    if (typeof Touch === 'function' && typeof TouchEvent === 'function') {
+                        var touch = new Touch({
+                            identifier: pid, target: target,
+                            clientX: x, clientY: y, pageX: x, pageY: y,
+                            radiusX: 4, radiusY: 4, force: 1
+                        });
+                        target.dispatchEvent(new TouchEvent('touchstart', {
+                            bubbles: true, cancelable: true,
+                            touches: [touch], targetTouches: [touch], changedTouches: [touch]
+                        }));
+                    }
+                } catch (e) {}
+            }
+
+            setTimeout(function() {
+                try {
+                    target.dispatchEvent(new PointerEvent('pointerup', {
+                        bubbles: true, cancelable: true, view: window,
+                        clientX: x, clientY: y, screenX: x, screenY: y,
+                        pointerId: pid, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0
+                    }));
+                } catch (e) {}
+
+                if (full) {
+                    try {
+                        target.dispatchEvent(new MouseEvent('mouseup', {
+                            bubbles: true, cancelable: true, view: window,
+                            clientX: x, clientY: y, button: 0, buttons: 0
+                        }));
+                    } catch (e) {}
+                    try {
+                        if (typeof Touch === 'function' && typeof TouchEvent === 'function') {
+                            var touchEnd = new Touch({
+                                identifier: pid, target: target,
+                                clientX: x, clientY: y, pageX: x, pageY: y,
+                                radiusX: 4, radiusY: 4, force: 0
+                            });
+                            target.dispatchEvent(new TouchEvent('touchend', {
+                                bubbles: true, cancelable: true,
+                                touches: [], targetTouches: [], changedTouches: [touchEnd]
+                            }));
+                        }
+                    } catch (e) {}
+                }
+
+                try {
+                    target.dispatchEvent(new MouseEvent('click', {
+                        bubbles: true, cancelable: true, view: window,
+                        clientX: x, clientY: y, button: 0, buttons: 0
+                    }));
+                } catch (e) {}
+            }, 35);
+        }
+
+        function postStatus(msg) {
+            try {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.autoClickStatus) {
+                    window.webkit.messageHandlers.autoClickStatus.postMessage(msg);
+                }
+            } catch (e) {}
+        }
+
+        window.addEventListener('message', function(ev) {
+            var data = ev.data;
+            if (!data || data.type !== '__AUTO_CLICK_V11__') return;
+            var ix = data.x, iy = data.y, dbg = data.dbg, full = data.full;
+            if (dbg) showRipple(ix, iy, '#00e5ff');
+            var el = document.elementFromPoint(ix, iy) || document.body || document.documentElement;
+            if (!el) return;
+            if (el.tagName === 'IFRAME') {
+                var info = getCumulativeLinearMatrix(el);
+                var dx = ix - info.cx, dy = iy - info.cy;
+                var lx = info.inv[0]*dx + info.inv[2]*dy + info.w / 2;
+                var ly = info.inv[1]*dx + info.inv[3]*dy + info.h / 2;
+                try {
+                    el.contentWindow.postMessage({ type: '__AUTO_CLICK_V11__', x: lx, y: ly, dbg: dbg, full: full }, '*');
+                } catch (e) {}
+                return;
+            }
+            dispatchTap(el, ix, iy, full);
+        });
+
+        window.__triggerAutoClick = function(x, y, dbgNum, fullNum) {
+            var dbg = !!dbgNum;
+            var full = !!fullNum;
+            var vv = window.visualViewport;
+            var vx = vv ? (x - vv.offsetLeft) : x;
+            var vy = vv ? (y - vv.offsetTop) : y;
+
+            if (dbg) showRipple(vx, vy, '#00ff66');
+            var el = document.elementFromPoint(vx, vy);
+            if (!el) {
+                if (dbg) postStatus('Miss (' + Math.round(vx) + ',' + Math.round(vy) + ')');
+                return;
+            }
+            if (el.tagName === 'IFRAME') {
+                var info = getCumulativeLinearMatrix(el);
+                var dx = vx - info.cx, dy = vy - info.cy;
+                var lx = info.inv[0]*dx + info.inv[2]*dy + info.w / 2;
+                var ly = info.inv[1]*dx + info.inv[3]*dy + info.h / 2;
+                if (dbg) postStatus('IFRAME (' + Math.round(lx) + ',' + Math.round(ly) + ')');
+                try {
+                    el.contentWindow.postMessage({ type: '__AUTO_CLICK_V11__', x: lx, y: ly, dbg: dbg, full: full }, '*');
+                } catch (e) {}
+                return;
+            }
+            if (dbg) postStatus(el.tagName + ' (' + Math.round(vx) + ',' + Math.round(vy) + ')');
+            dispatchTap(el, vx, vy, full);
+        };
+    })();
+    """
+}
+
+// MARK: - WebView Wrapper
+
+struct AutoClickWebView: UIViewRepresentable {
+    @ObservedObject var engine: AutoClickEngine
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(engine: engine)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let contentController = WKUserContentController()
+        let userScript = WKUserScript(
+            source: AutoClickEngine.injectedJS,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false
+        )
+        contentController.addUserScript(userScript)
+        contentController.add(context.coordinator, name: "autoClickStatus")
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.allowsBackForwardNavigationGestures = true
+        webView.isOpaque = true
+
+        engine.webView = webView
+        if let url = URL(string: engine.urlString) {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        private weak var engine: AutoClickEngine?
+
+        init(engine: AutoClickEngine) {
