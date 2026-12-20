@@ -59,7 +59,6 @@ final class AutoClickEngine: ObservableObject {
     @Published var barCollapsed: Bool = false
     @Published var barPosition: CGPoint = CGPoint(x: 38, y: 260)
 
-    // Tối ưu máy
     @Published var adBlockEnabled: Bool = true
     @Published var isScreenDimmed: Bool = false
 
@@ -80,6 +79,7 @@ final class AutoClickEngine: ObservableObject {
 
     let webView: WKWebView
 
+    private var internalClicksDone: Int = 0
     private var currentIndex: Int = 0
     private var pendingWork: DispatchWorkItem?
     private var countdownTimer: Timer?
@@ -108,9 +108,21 @@ final class AutoClickEngine: ObservableObject {
 
     static let injectedJS = """
     (function() {
-      if (window.__autoClickReadyV7) return 'ALREADY';
-      window.__autoClickReadyV7 = true;
-      window.__tapSeqV7 = 1;
+      if (window.__autoClickReadyV8) return 'ALREADY';
+      window.__autoClickReadyV8 = true;
+      window.__tapSeqV8 = 1;
+
+      let cachedIframe = null;
+      let cachedInfo = null;
+      let cachedAt = 0;
+
+      function invalidateCache() {
+        cachedIframe = null;
+        cachedInfo = null;
+        cachedAt = 0;
+      }
+      window.addEventListener('resize', invalidateCache, { passive: true });
+      window.addEventListener('scroll', invalidateCache, { passive: true });
 
       function mul2x2(m1, m2) {
         return [
@@ -142,21 +154,31 @@ final class AutoClickEngine: ObservableObject {
         return [1, 0, 0, 1];
       }
 
-      function getCumulativeLinearMatrix(el) {
+      function getIframeInfo(el) {
+        const now = Date.now();
+        if (cachedIframe === el && cachedInfo && (now - cachedAt) < 1500) {
+          return cachedInfo;
+        }
         const chain = [];
         let node = el;
         while (node && node.nodeType === 1) {
           const t = window.getComputedStyle(node).transform;
-          if (t && t !== 'none') {
-            chain.push(parseTransform(t));
-          }
+          if (t && t !== 'none') chain.push(parseTransform(t));
           node = node.parentElement;
         }
         let mat = [1, 0, 0, 1];
-        for (let i = chain.length - 1; i >= 0; i--) {
-          mat = mul2x2(mat, chain[i]);
-        }
-        return mat;
+        for (let i = chain.length - 1; i >= 0; i--) mat = mul2x2(mat, chain[i]);
+        const rect = el.getBoundingClientRect();
+        cachedIframe = el;
+        cachedInfo = {
+          cx: rect.left + rect.width / 2,
+          cy: rect.top + rect.height / 2,
+          hw: (el.clientWidth || rect.width) / 2,
+          hh: (el.clientHeight || rect.height) / 2,
+          inv: inv2x2(mat)
+        };
+        cachedAt = now;
+        return cachedInfo;
       }
 
       function showRipple(x, y, color) {
@@ -172,18 +194,12 @@ final class AutoClickEngine: ObservableObject {
           dot.style.borderRadius = '50%';
           dot.style.background = color || 'rgba(0, 255, 100, 0.95)';
           dot.style.border = '1px solid #ffffff';
-          dot.style.boxShadow = '0 0 6px rgba(0,255,100,0.9)';
           dot.style.zIndex = '2147483647';
           dot.style.pointerEvents = 'none';
-          dot.style.transition = 'opacity 0.22s ease-out, transform 0.22s ease-out';
           (document.body || document.documentElement).appendChild(dot);
-          requestAnimationFrame(function() {
-            dot.style.opacity = '0';
-            dot.style.transform = 'scale(1.8)';
-          });
           setTimeout(function() {
             if (dot.parentNode) dot.parentNode.removeChild(dot);
-          }, 240);
+          }, 180);
         } catch (e) {}
       }
 
@@ -210,44 +226,31 @@ final class AutoClickEngine: ObservableObject {
         if (!el) return 'NO_EL';
 
         if (el.tagName === 'IFRAME') {
-          const rect = el.getBoundingClientRect();
-          const innerW = el.clientWidth || rect.width;
-          const innerH = el.clientHeight || rect.height;
-          const cx = rect.left + rect.width / 2;
-          const cy = rect.top + rect.height / 2;
-          const mat = getCumulativeLinearMatrix(el);
-          const inv = inv2x2(mat);
-          const dx = vx - cx;
-          const dy = vy - cy;
-          const ix = innerW / 2 + inv[0]*dx + inv[2]*dy;
-          const iy = innerH / 2 + inv[1]*dx + inv[3]*dy;
-
+          const info = getIframeInfo(el);
+          const dx = vx - info.cx;
+          const dy = vy - info.cy;
+          const ix = info.hw + info.inv[0]*dx + info.inv[2]*dy;
+          const iy = info.hh + info.inv[1]*dx + info.inv[3]*dy;
           try {
             el.contentWindow.postMessage({
-              type: '__AUTO_CLICK_V7__',
+              type: '__AUTO_CLICK_V8__',
               x: ix,
               y: iy,
               debug: !!debug
             }, '*');
           } catch (e) {}
-          return 'IFRAME (' + Math.round(ix) + ',' + Math.round(iy) + ')';
+          return debug ? ('IFRAME (' + Math.round(ix) + ',' + Math.round(iy) + ')') : 'OK';
         }
 
         if (debug && !isTop) showRipple(vx, vy, 'rgba(0, 200, 255, 0.95)');
 
-        const pid = (window.__tapSeqV7 = (window.__tapSeqV7 % 9000) + 1);
-        const pageX = vx + window.scrollX;
-        const pageY = vy + window.scrollY;
-        const screenX = vx + (window.screenX || 0);
-        const screenY = vy + (window.screenY || 0);
+        const pid = (window.__tapSeqV8 = (window.__tapSeqV8 % 9000) + 1);
         const downOpts = {
           bubbles: true,
           cancelable: true,
           view: window,
           clientX: vx,
           clientY: vy,
-          screenX: screenX,
-          screenY: screenY,
           button: 0,
           buttons: 1
         };
@@ -269,10 +272,8 @@ final class AutoClickEngine: ObservableObject {
             target: el,
             clientX: vx,
             clientY: vy,
-            pageX: pageX,
-            pageY: pageY,
-            screenX: screenX,
-            screenY: screenY
+            pageX: vx + window.scrollX,
+            pageY: vy + window.scrollY
           });
           el.dispatchEvent(new TouchEvent('touchstart', {
             bubbles: true,
@@ -307,7 +308,7 @@ final class AutoClickEngine: ObservableObject {
           el.dispatchEvent(new MouseEvent('click', upOpts));
         }, 35);
 
-        return 'HIT:' + el.tagName + ' (' + Math.round(vx) + ',' + Math.round(vy) + ')';
+        return debug ? ('HIT:' + el.tagName + ' (' + Math.round(vx) + ',' + Math.round(vy) + ')') : 'OK';
       }
 
       window.__triggerAutoClick = function(x, y, debug) {
@@ -315,7 +316,7 @@ final class AutoClickEngine: ObservableObject {
       };
 
       window.addEventListener('message', function(e) {
-        if (e.data && e.data.type === '__AUTO_CLICK_V7__') {
+        if (e.data && e.data.type === '__AUTO_CLICK_V8__') {
           fireClick(e.data.x, e.data.y, false, e.data.debug);
         }
       });
@@ -345,7 +346,6 @@ final class AutoClickEngine: ObservableObject {
         loadURL(urlText)
     }
 
-    // Bộ lọc quảng cáo/tracking gốc của WebKit (0% chạy ngầm)
     func setupContentBlocker() {
         WKContentRuleListStore.default().compileContentRuleList(
             forIdentifier: "AutoClickTrackerBlock",
@@ -368,7 +368,6 @@ final class AutoClickEngine: ObservableObject {
         }
     }
 
-    // Xóa cache đĩa/RAM nhưng GIỮ NGUYÊN cookie đăng nhập Facebook
     func clearWebCacheKeepLogin() {
         let cacheTypes: Set<String> = [
             WKWebsiteDataTypeDiskCache,
@@ -407,17 +406,19 @@ final class AutoClickEngine: ObservableObject {
           return window.__triggerAutoClick ? window.__triggerAutoClick(\(sx), \(sy), \(dbg)) : 'NO_FN';
         })();
         """
-        webView.evaluateJavaScript(js) { [weak self] result, error in
-            guard let self = self, self.showTapDebug else { return }
-            DispatchQueue.main.async {
-                if let err = error {
-                    self.lastHitInfo = "ERR: \(err.localizedDescription)"
-                } else if let str = result as? String {
-                    self.lastHitInfo = str
-                } else {
-                    self.lastHitInfo = "NIL"
+        if showTapDebug {
+            webView.evaluateJavaScript(js) { [weak self] result, error in
+                guard let self = self, self.showTapDebug else { return }
+                DispatchQueue.main.async {
+                    if let err = error {
+                        self.lastHitInfo = "ERR: \(err.localizedDescription)"
+                    } else if let str = result as? String {
+                        self.lastHitInfo = str
+                    }
                 }
             }
+        } else {
+            webView.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
@@ -463,6 +464,7 @@ final class AutoClickEngine: ObservableObject {
         isRunning = true
         UIApplication.shared.isIdleTimerDisabled = true
         currentIndex = 0
+        internalClicksDone = 0
         totalClicksDone = 0
 
         if stopMode == .timer {
@@ -470,7 +472,7 @@ final class AutoClickEngine: ObservableObject {
             remainingSeconds = totalSec
             endTime = Date().addingTimeInterval(TimeInterval(totalSec))
             countdownTimer?.invalidate()
-            countdownTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 guard let self = self, self.isRunning, let end = self.endTime else { return }
                 let left = max(0, Int(ceil(end.timeIntervalSinceNow)))
                 self.remainingSeconds = left
@@ -488,6 +490,7 @@ final class AutoClickEngine: ObservableObject {
 
     func stopAutoClick() {
         isRunning = false
+        totalClicksDone = internalClicksDone
         UIApplication.shared.isIdleTimerDisabled = false
         pendingWork?.cancel()
         pendingWork = nil
@@ -507,12 +510,17 @@ final class AutoClickEngine: ObservableObject {
             let pt = self.points[targetIdx]
 
             self.click(at: pt.position)
-            self.totalClicksDone += 1
+            self.internalClicksDone += 1
             self.currentIndex += 1
 
-            if self.stopMode == .clickCount && self.totalClicksDone >= max(1, self.maxClicks) {
+            // Giảm vẽ lại SwiftUI: chế độ Vô hạn chỉ cập nhật số đếm mỗi 5 lần
+            if self.stopMode == .clickCount || self.internalClicksDone % 5 == 0 {
+                self.totalClicksDone = self.internalClicksDone
+            }
+
+            if self.stopMode == .clickCount && self.internalClicksDone >= max(1, self.maxClicks) {
                 self.stopAutoClick()
-                self.showToast("Đã bấm đủ \(self.totalClicksDone) lần")
+                self.showToast("Đã bấm đủ \(self.internalClicksDone) lần")
                 return
             }
             if self.stopMode == .timer, let end = self.endTime, Date() >= end {
@@ -758,7 +766,6 @@ struct ContentView: View {
                 }
             }
 
-            // Lớp phủ màn đen OLED tiết kiệm pin khi treo máy
             if engine.isScreenDimmed {
                 Color.black.opacity(0.95)
                     .ignoresSafeArea()
@@ -801,9 +808,7 @@ struct ContentView: View {
     private func floatingControlBar(in size: CGSize) -> some View {
         if engine.barCollapsed {
             Button {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    engine.barCollapsed = false
-                }
+                engine.barCollapsed = false
             } label: {
                 ZStack {
                     Circle()
@@ -813,7 +818,6 @@ struct ContentView: View {
                         .font(.footnote.bold())
                         .foregroundColor(.white)
                 }
-                .shadow(radius: 4)
             }
         } else {
             VStack(spacing: 10) {
@@ -857,7 +861,6 @@ struct ContentView: View {
                         .foregroundColor(engine.hideTargets ? .purple : .primary)
                 }
 
-                // Nút màn đen tiết kiệm pin khi treo máy
                 Button {
                     engine.isScreenDimmed = true
                 } label: {
@@ -870,9 +873,7 @@ struct ContentView: View {
                 }
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        engine.barCollapsed = true
-                    }
+                    engine.barCollapsed = true
                 } label: {
                     Image(systemName: "arrow.down.right.and.arrow.up.left")
                         .font(.caption)
@@ -882,13 +883,12 @@ struct ContentView: View {
             .font(.headline)
             .padding(.vertical, 9)
             .padding(.horizontal, 9)
-            .background(.ultraThinMaterial)
+            .background(Color(.systemBackground).opacity(0.88))
             .clipShape(Capsule())
             .overlay(
                 Capsule()
-                    .stroke(Color.primary.opacity(0.15), lineWidth: 1)
+                    .stroke(Color.primary.opacity(0.2), lineWidth: 1)
             )
-            .shadow(radius: 4)
         }
     }
 }
