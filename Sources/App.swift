@@ -81,7 +81,7 @@ final class AutoClickEngine: ObservableObject {
 
     @Published var offsetX: Double = 0
     @Published var offsetY: Double = 0
-    @Published var tapMode: TapEngineMode = .ultraLight {
+    @Published var tapMode: TapEngineMode = .compatible {
         didSet { UserDefaults.standard.set(tapMode.rawValue, forKey: tapModeKey) }
     }
 
@@ -93,7 +93,7 @@ final class AutoClickEngine: ObservableObject {
 
     private let slotsKey = "AutoClickWeb.SavedSlots.v7"
     private let currentStateKey = "AutoClickWeb.CurrentState.v7"
-    private let tapModeKey = "AutoClickWeb.TapMode.v10"
+    private let tapModeKey = "AutoClickWeb.TapMode.v12"
 
     private let rhythmQueue = DispatchQueue(label: "autoclick.rhythm", qos: .userInteractive)
     private var rhythmToken: Int = 0
@@ -166,6 +166,7 @@ final class AutoClickEngine: ObservableObject {
     func start() {
         guard !points.isEmpty else { return }
         saveCurrentState()
+        injectEngineScriptIfNeeded()
         rhythmToken += 1
         let token = rhythmToken
 
@@ -564,7 +565,7 @@ struct SettingsSheetView: View {
                         ForEach(TapEngineMode.allCases) { Text($0.title).tag($0) }
                     }.pickerStyle(.segmented)
                     Text(engine.tapMode == .ultraLight
-                         ? "Siêu nhẹ: giảm tải tối đa, giữ nhịp bấm đều nhất."
+                         ? "Siêu nhẹ: chỉ gửi PointerEvent (một số game FB sẽ không nhận)."
                          : "Tương thích: gửi thêm sự kiện cảm ứng đầy đủ nếu nút game không nhận.")
                         .font(.caption).foregroundColor(.secondary)
                     Toggle("Hiện chấm debug xanh lá/xanh dương", isOn: $engine.showTapDebug)
