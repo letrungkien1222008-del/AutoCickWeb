@@ -108,9 +108,9 @@ final class AutoClickEngine: ObservableObject {
 
     static let injectedJS = """
     (function() {
-      if (window.__autoClickReadyV8) return 'ALREADY';
-      window.__autoClickReadyV8 = true;
-      window.__tapSeqV8 = 1;
+      if (window.__autoClickReadyV9) return 'ALREADY';
+      window.__autoClickReadyV9 = true;
+      window.__tapSeqV9 = 1;
 
       let cachedIframe = null;
       let cachedInfo = null;
@@ -156,7 +156,7 @@ final class AutoClickEngine: ObservableObject {
 
       function getIframeInfo(el) {
         const now = Date.now();
-        if (cachedIframe === el && cachedInfo && (now - cachedAt) < 1500) {
+        if (cachedIframe === el && cachedInfo && (now - cachedAt) < 10000) {
           return cachedInfo;
         }
         const chain = [];
@@ -233,7 +233,7 @@ final class AutoClickEngine: ObservableObject {
           const iy = info.hh + info.inv[1]*dx + info.inv[3]*dy;
           try {
             el.contentWindow.postMessage({
-              type: '__AUTO_CLICK_V8__',
+              type: '__AUTO_CLICK_V9__',
               x: ix,
               y: iy,
               debug: !!debug
@@ -244,7 +244,7 @@ final class AutoClickEngine: ObservableObject {
 
         if (debug && !isTop) showRipple(vx, vy, 'rgba(0, 200, 255, 0.95)');
 
-        const pid = (window.__tapSeqV8 = (window.__tapSeqV8 % 9000) + 1);
+        const pid = (window.__tapSeqV9 = (window.__tapSeqV9 % 9000) + 1);
         const downOpts = {
           bubbles: true,
           cancelable: true,
@@ -316,7 +316,7 @@ final class AutoClickEngine: ObservableObject {
       };
 
       window.addEventListener('message', function(e) {
-        if (e.data && e.data.type === '__AUTO_CLICK_V8__') {
+        if (e.data && e.data.type === '__AUTO_CLICK_V9__') {
           fireClick(e.data.x, e.data.y, false, e.data.debug);
         }
       });
@@ -398,14 +398,7 @@ final class AutoClickEngine: ObservableObject {
         let sx = String(format: "%.2f", tx)
         let sy = String(format: "%.2f", ty)
         let dbg = showTapDebug ? "true" : "false"
-        let js = """
-        (function() {
-          if (!window.__triggerAutoClick) {
-            \(AutoClickEngine.injectedJS)
-          }
-          return window.__triggerAutoClick ? window.__triggerAutoClick(\(sx), \(sy), \(dbg)) : 'NO_FN';
-        })();
-        """
+        let js = "window.__triggerAutoClick&&window.__triggerAutoClick(\(sx),\(sy),\(dbg))"
         if showTapDebug {
             webView.evaluateJavaScript(js) { [weak self] result, error in
                 guard let self = self, self.showTapDebug else { return }
@@ -513,7 +506,6 @@ final class AutoClickEngine: ObservableObject {
             self.internalClicksDone += 1
             self.currentIndex += 1
 
-            // Giảm vẽ lại SwiftUI: chế độ Vô hạn chỉ cập nhật số đếm mỗi 5 lần
             if self.stopMode == .clickCount || self.internalClicksDone % 5 == 0 {
                 self.totalClicksDone = self.internalClicksDone
             }
