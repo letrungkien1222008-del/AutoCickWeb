@@ -43,6 +43,8 @@ struct SavedPreset: Identifiable, Codable {
     var maxClicks: Int
     var timerMinutes: Int
     var timerSeconds: Int
+    var offsetX: Double?
+    var offsetY: Double?
 }
 
 final class AutoClickEngine: ObservableObject {
@@ -54,7 +56,10 @@ final class AutoClickEngine: ObservableObject {
     @Published var hideTargets: Bool = false
     @Published var showTapDebug: Bool = true
     @Published var barCollapsed: Bool = false
-    @Published var barPosition: CGPoint = CGPoint(x: 42, y: 260)
+    @Published var barPosition: CGPoint = CGPoint(x: 38, y: 260)
+
+    @Published var offsetX: Double = 0
+    @Published var offsetY: Double = 0
 
     @Published var stopMode: StopMode = .infinite
     @Published var maxClicks: Int = 100
@@ -75,13 +80,62 @@ final class AutoClickEngine: ObservableObject {
     private var countdownTimer: Timer?
     private var endTime: Date?
 
-    private let slotsKey = "AutoClickWeb.SavedSlots.v4"
-    private let currentStateKey = "AutoClickWeb.CurrentState.v4"
+    private let slotsKey = "AutoClickWeb.SavedSlots.v6"
+    private let currentStateKey = "AutoClickWeb.CurrentState.v6"
 
     static let injectedJS = """
     (function() {
-      if (window.__autoClickReadyV4) return 'ALREADY';
-      window.__autoClickReadyV4 = true;
+      if (window.__autoClickReadyV6) return 'ALREADY';
+      window.__autoClickReadyV6 = true;
+      window.__tapSeqV6 = 1;
+
+      function mul2x2(m1, m2) {
+        return [
+          m1[0]*m2[0] + m1[2]*m2[1],
+          m1[1]*m2[0] + m1[3]*m2[1],
+          m1[0]*m2[2] + m1[2]*m2[3],
+          m1[1]*m2[2] + m1[3]*m2[3]
+        ];
+      }
+
+      function inv2x2(m) {
+        const det = m[0]*m[3] - m[1]*m[2];
+        if (Math.abs(det) < 1e-8) return [1, 0, 0, 1];
+        return [m[3]/det, -m[1]/det, -m[2]/det, m[0]/det];
+      }
+
+      function parseTransform(str) {
+        if (!str || str === 'none') return [1, 0, 0, 1];
+        const m = str.match(/matrix\\(([^)]+)\\)/);
+        if (m) {
+          const p = m[1].split(',').map(Number);
+          return [p[0], p[1], p[2], p[3]];
+        }
+        const m3 = str.match(/matrix3d\\(([^)]+)\\)/);
+        if (m3) {
+          const p = m3[1].split(',').map(Number);
+          return [p[0], p[1], p[4], p[5]];
+        }
+        return [1, 0, 0, 1];
+      }
+
+      // Nhân dồn toàn bộ xoay/thu phóng CSS từ thẻ cha ngoài cùng vào tới iframe
+      function getCumulativeLinearMatrix(el) {
+        const chain = [];
+        let node = el;
+        while (node && node.nodeType === 1) {
+          const t = window.getComputedStyle(node).transform;
+          if (t && t !== 'none') {
+            chain.push(parseTransform(t));
+          }
+          node = node.parentElement;
+        }
+        let mat = [1, 0, 0, 1];
+        for (let i = chain.length - 1; i >= 0; i--) {
+          mat = mul2x2(mat, chain[i]);
+        }
+        return mat;
+      }
 
       function showRipple(x, y, color) {
         try {
@@ -89,25 +143,25 @@ final class AutoClickEngine: ObservableObject {
           dot.style.position = 'fixed';
           dot.style.left = x + 'px';
           dot.style.top = y + 'px';
-          dot.style.width = '18px';
-          dot.style.height = '18px';
-          dot.style.marginLeft = '-9px';
-          dot.style.marginTop = '-9px';
+          dot.style.width = '8px';
+          dot.style.height = '8px';
+          dot.style.marginLeft = '-4px';
+          dot.style.marginTop = '-4px';
           dot.style.borderRadius = '50%';
-          dot.style.background = color || 'rgba(0, 255, 100, 0.85)';
-          dot.style.border = '2px solid #ffffff';
-          dot.style.boxShadow = '0 0 10px rgba(0,255,100,0.95)';
+          dot.style.background = color || 'rgba(0, 255, 100, 0.95)';
+          dot.style.border = '1px solid #ffffff';
+          dot.style.boxShadow = '0 0 6px rgba(0,255,100,0.9)';
           dot.style.zIndex = '2147483647';
           dot.style.pointerEvents = 'none';
-          dot.style.transition = 'opacity 0.25s ease-out, transform 0.25s ease-out';
+          dot.style.transition = 'opacity 0.22s ease-out, transform 0.22s ease-out';
           (document.body || document.documentElement).appendChild(dot);
           requestAnimationFrame(function() {
             dot.style.opacity = '0';
-            dot.style.transform = 'scale(1.6)';
+            dot.style.transform = 'scale(1.8)';
           });
           setTimeout(function() {
             if (dot.parentNode) dot.parentNode.removeChild(dot);
-          }, 280);
+          }, 240);
         } catch (e) {}
       }
 
@@ -115,10 +169,12 @@ final class AutoClickEngine: ObservableObject {
         if (!isTop || !window.visualViewport) return { x: x, y: y };
         const vv = window.visualViewport;
         const scale = vv.scale || 1;
-        return {
-          x: x / scale + (vv.offsetLeft || 0),
-          y: y / scale + (vv.offsetTop || 0)
-        };
+        const ox = vv.offsetLeft || 0;
+        const oy = vv.offsetTop || 0;
+        if (Math.abs(scale - 1) <= 0.01 && Math.abs(ox) <= 0.5 && Math.abs(oy) <= 0.5) {
+          return { x: x, y: y };
+        }
+        return { x: x / scale + ox, y: y / scale + oy };
       }
 
       function fireClick(rawX, rawY, isTop, debug) {
@@ -126,7 +182,7 @@ final class AutoClickEngine: ObservableObject {
         const vx = pt.x;
         const vy = pt.y;
 
-        if (debug && isTop) showRipple(vx, vy, 'rgba(0, 255, 100, 0.9)');
+        if (debug && isTop) showRipple(vx, vy, 'rgba(0, 255, 100, 0.95)');
 
         const el = document.elementFromPoint(vx, vy);
         if (!el) return 'NO_EL';
@@ -135,13 +191,18 @@ final class AutoClickEngine: ObservableObject {
           const rect = el.getBoundingClientRect();
           const innerW = el.clientWidth || rect.width;
           const innerH = el.clientHeight || rect.height;
-          const sx = rect.width > 0 ? innerW / rect.width : 1;
-          const sy = rect.height > 0 ? innerH / rect.height : 1;
-          const ix = (vx - rect.left - (el.clientLeft || 0)) * sx;
-          const iy = (vy - rect.top - (el.clientTop || 0)) * sy;
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const mat = getCumulativeLinearMatrix(el);
+          const inv = inv2x2(mat);
+          const dx = vx - cx;
+          const dy = vy - cy;
+          const ix = innerW / 2 + inv[0]*dx + inv[2]*dy;
+          const iy = innerH / 2 + inv[1]*dx + inv[3]*dy;
+
           try {
             el.contentWindow.postMessage({
-              type: '__AUTO_CLICK_V4__',
+              type: '__AUTO_CLICK_V6__',
               x: ix,
               y: iy,
               debug: !!debug
@@ -150,13 +211,14 @@ final class AutoClickEngine: ObservableObject {
           return 'IFRAME (' + Math.round(ix) + ',' + Math.round(iy) + ')';
         }
 
-        if (debug && !isTop) showRipple(vx, vy, 'rgba(0, 200, 255, 0.9)');
+        if (debug && !isTop) showRipple(vx, vy, 'rgba(0, 200, 255, 0.95)');
 
+        const pid = (window.__tapSeqV6 = (window.__tapSeqV6 % 9000) + 1);
         const pageX = vx + window.scrollX;
         const pageY = vy + window.scrollY;
         const screenX = vx + (window.screenX || 0);
         const screenY = vy + (window.screenY || 0);
-        const opts = {
+        const downOpts = {
           bubbles: true,
           cancelable: true,
           view: window,
@@ -169,18 +231,19 @@ final class AutoClickEngine: ObservableObject {
         };
 
         try {
-          el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, opts, {
-            pointerId: 1,
+          el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, downOpts, {
+            pointerId: pid,
             pointerType: 'touch',
             isPrimary: true
           })));
         } catch (e) {}
 
-        el.dispatchEvent(new MouseEvent('mousedown', opts));
+        el.dispatchEvent(new MouseEvent('mousedown', downOpts));
 
+        let touchObj = null;
         try {
-          const t = new Touch({
-            identifier: Date.now() % 100000,
+          touchObj = new Touch({
+            identifier: pid,
             target: el,
             clientX: vx,
             clientY: vy,
@@ -192,30 +255,36 @@ final class AutoClickEngine: ObservableObject {
           el.dispatchEvent(new TouchEvent('touchstart', {
             bubbles: true,
             cancelable: true,
-            touches: [t],
-            targetTouches: [t],
-            changedTouches: [t]
-          }));
-          el.dispatchEvent(new TouchEvent('touchend', {
-            bubbles: true,
-            cancelable: true,
-            touches: [],
-            targetTouches: [],
-            changedTouches: [t]
+            touches: [touchObj],
+            targetTouches: [touchObj],
+            changedTouches: [touchObj]
           }));
         } catch (e) {}
 
-        try {
-          el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, opts, {
-            pointerId: 1,
-            pointerType: 'touch',
-            isPrimary: true,
-            buttons: 0
-          })));
-        } catch (e) {}
+        setTimeout(function() {
+          const upOpts = Object.assign({}, downOpts, { buttons: 0 });
+          if (touchObj) {
+            try {
+              el.dispatchEvent(new TouchEvent('touchend', {
+                bubbles: true,
+                cancelable: true,
+                touches: [],
+                targetTouches: [],
+                changedTouches: [touchObj]
+              }));
+            } catch (e) {}
+          }
+          try {
+            el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, upOpts, {
+              pointerId: pid,
+              pointerType: 'touch',
+              isPrimary: true
+            })));
+          } catch (e) {}
+          el.dispatchEvent(new MouseEvent('mouseup', upOpts));
+          el.dispatchEvent(new MouseEvent('click', upOpts));
+        }, 35);
 
-        el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, opts, { buttons: 0 })));
-        el.dispatchEvent(new MouseEvent('click', Object.assign({}, opts, { buttons: 0 })));
         return 'HIT:' + el.tagName + ' (' + Math.round(vx) + ',' + Math.round(vy) + ')';
       }
 
@@ -224,7 +293,7 @@ final class AutoClickEngine: ObservableObject {
       };
 
       window.addEventListener('message', function(e) {
-        if (e.data && e.data.type === '__AUTO_CLICK_V4__') {
+        if (e.data && e.data.type === '__AUTO_CLICK_V6__') {
           fireClick(e.data.x, e.data.y, false, e.data.debug);
         }
       });
@@ -261,8 +330,10 @@ final class AutoClickEngine: ObservableObject {
     }
 
     func click(at point: CGPoint) {
-        let sx = String(format: "%.2f", point.x)
-        let sy = String(format: "%.2f", point.y)
+        let tx = point.x + CGFloat(offsetX)
+        let ty = point.y + CGFloat(offsetY)
+        let sx = String(format: "%.2f", tx)
+        let sy = String(format: "%.2f", ty)
         let dbg = showTapDebug ? "true" : "false"
         let js = """
         (function() {
@@ -361,7 +432,7 @@ final class AutoClickEngine: ObservableObject {
     private func scheduleNextClick() {
         guard isRunning, !points.isEmpty else { return }
         let idx = currentIndex % points.count
-        let delaySec = max(0.02, points[idx].delayMs / 1000.0)
+        let delaySec = max(0.06, points[idx].delayMs / 1000.0)
 
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.isRunning, !self.points.isEmpty else { return }
@@ -406,6 +477,8 @@ final class AutoClickEngine: ObservableObject {
         slots[index].maxClicks = maxClicks
         slots[index].timerMinutes = timerMinutes
         slots[index].timerSeconds = timerSeconds
+        slots[index].offsetX = offsetX
+        slots[index].offsetY = offsetY
         persistSlots()
         saveCurrentState()
         showToast("Đã lưu vào \(slots[index].name)")
@@ -424,6 +497,8 @@ final class AutoClickEngine: ObservableObject {
         maxClicks = preset.maxClicks
         timerMinutes = preset.timerMinutes
         timerSeconds = preset.timerSeconds
+        offsetX = preset.offsetX ?? 0
+        offsetY = preset.offsetY ?? 0
         if !preset.urlText.isEmpty && preset.urlText != urlText {
             loadURL(preset.urlText)
         }
@@ -452,7 +527,9 @@ final class AutoClickEngine: ObservableObject {
                     stopMode: .infinite,
                     maxClicks: 100,
                     timerMinutes: 5,
-                    timerSeconds: 0
+                    timerSeconds: 0,
+                    offsetX: 0,
+                    offsetY: 0
                 )
             }
         }
@@ -467,7 +544,9 @@ final class AutoClickEngine: ObservableObject {
             stopMode: stopMode,
             maxClicks: maxClicks,
             timerMinutes: timerMinutes,
-            timerSeconds: timerSeconds
+            timerSeconds: timerSeconds,
+            offsetX: offsetX,
+            offsetY: offsetY
         )
         if let data = try? JSONEncoder().encode(current) {
             UserDefaults.standard.set(data, forKey: currentStateKey)
@@ -484,6 +563,8 @@ final class AutoClickEngine: ObservableObject {
             maxClicks = decoded.maxClicks
             timerMinutes = decoded.timerMinutes
             timerSeconds = decoded.timerSeconds
+            offsetX = decoded.offsetX ?? 0
+            offsetY = decoded.offsetY ?? 0
         }
     }
 
@@ -526,10 +607,10 @@ struct ContentView: View {
 
             if engine.showTapDebug && !engine.lastHitInfo.isEmpty {
                 Text(engine.lastHitInfo)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2)
                     .background(Color.black.opacity(0.8))
             }
 
@@ -593,7 +674,7 @@ struct ContentView: View {
                                         dragBarStart = engine.barPosition
                                     }
                                     if let start = dragBarStart {
-                                        let nx = min(max(24, start.x + value.translation.width), geo.size.width - 24)
+                                        let nx = min(max(22, start.x + value.translation.width), geo.size.width - 22)
                                         let ny = min(max(36, start.y + value.translation.height), geo.size.height - 36)
                                         engine.barPosition = CGPoint(x: nx, y: ny)
                                     }
@@ -624,17 +705,17 @@ struct ContentView: View {
                 ZStack {
                     Circle()
                         .fill(engine.isRunning ? Color.green : Color.blue)
-                        .frame(width: 42, height: 42)
+                        .frame(width: 38, height: 38)
                     Image(systemName: engine.isRunning ? "pause.fill" : "slider.horizontal.3")
-                        .font(.subheadline.bold())
+                        .font(.footnote.bold())
                         .foregroundColor(.white)
                 }
                 .shadow(radius: 4)
             }
         } else {
-            VStack(spacing: 12) {
+            VStack(spacing: 11) {
                 Image(systemName: "line.3.horizontal")
-                    .font(.caption.bold())
+                    .font(.caption2.bold())
                     .foregroundColor(.secondary)
                     .padding(.top, 2)
 
@@ -683,20 +764,20 @@ struct ContentView: View {
                     }
                 } label: {
                     Image(systemName: "arrow.down.right.and.arrow.up.left")
-                        .font(.footnote)
+                        .font(.caption)
                         .foregroundColor(.secondary)
                 }
             }
-            .font(.title3)
-            .padding(.vertical, 10)
-            .padding(.horizontal, 10)
+            .font(.headline)
+            .padding(.vertical, 9)
+            .padding(.horizontal, 9)
             .background(.ultraThinMaterial)
             .clipShape(Capsule())
             .overlay(
                 Capsule()
                     .stroke(Color.primary.opacity(0.15), lineWidth: 1)
             )
-            .shadow(radius: 5)
+            .shadow(radius: 4)
         }
     }
 }
@@ -708,36 +789,31 @@ struct TargetMarkerView: View {
     var body: some View {
         ZStack {
             Circle()
-                .fill(Color.blue.opacity(isRunning ? 0.08 : 0.18))
-                .frame(width: 48, height: 48)
+                .fill(Color.blue.opacity(isRunning ? 0.04 : 0.10))
+                .frame(width: 32, height: 32)
             Circle()
-                .stroke(Color.blue.opacity(isRunning ? 0.45 : 0.9), lineWidth: 1.5)
-                .frame(width: 48, height: 48)
+                .stroke(Color.blue.opacity(isRunning ? 0.4 : 0.85), lineWidth: 1)
+                .frame(width: 32, height: 32)
 
-            Rectangle()
-                .fill(Color.white.opacity(0.85))
-                .frame(width: 18, height: 1)
-            Rectangle()
-                .fill(Color.white.opacity(0.85))
-                .frame(width: 1, height: 18)
+            Rectangle().fill(Color.white.opacity(0.9)).frame(width: 6, height: 0.8).offset(x: -7)
+            Rectangle().fill(Color.white.opacity(0.9)).frame(width: 6, height: 0.8).offset(x: 7)
+            Rectangle().fill(Color.white.opacity(0.9)).frame(width: 0.8, height: 6).offset(y: -7)
+            Rectangle().fill(Color.white.opacity(0.9)).frame(width: 0.8, height: 6).offset(y: 7)
 
             Circle()
                 .fill(Color.red)
-                .frame(width: 6, height: 6)
-                .overlay(
-                    Circle().stroke(Color.white, lineWidth: 1)
-                )
+                .frame(width: 3, height: 3)
 
             Text("\(number)")
-                .font(.system(size: 11, weight: .bold))
+                .font(.system(size: 9, weight: .bold))
                 .foregroundColor(.white)
-                .padding(.horizontal, 5)
+                .padding(.horizontal, 4)
                 .padding(.vertical, 1)
                 .background(Color.blue)
                 .clipShape(Capsule())
-                .offset(x: 20, y: -20)
+                .offset(x: 16, y: -16)
         }
-        .frame(width: 48, height: 48)
+        .frame(width: 32, height: 32)
         .contentShape(Circle())
     }
 }
@@ -749,8 +825,32 @@ struct SettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Hiển thị kiểm tra") {
+                Section("Hiển thị & Bù lệch tinh (pixel)") {
                     Toggle("Hiện chấm xanh & dòng báo vị trí bấm", isOn: $engine.showTapDebug)
+
+                    HStack {
+                        Text("Bù ngang X: \(Int(engine.offsetX)) px")
+                            .font(.subheadline)
+                        Spacer()
+                        Button("−1") { engine.offsetX = max(-20, engine.offsetX - 1); engine.saveCurrentState() }
+                            .buttonStyle(.bordered).font(.caption)
+                        Button("0") { engine.offsetX = 0; engine.saveCurrentState() }
+                            .buttonStyle(.bordered).font(.caption)
+                        Button("+1") { engine.offsetX = min(20, engine.offsetX + 1); engine.saveCurrentState() }
+                            .buttonStyle(.bordered).font(.caption)
+                    }
+
+                    HStack {
+                        Text("Bù dọc Y: \(Int(engine.offsetY)) px")
+                            .font(.subheadline)
+                        Spacer()
+                        Button("−1") { engine.offsetY = max(-20, engine.offsetY - 1); engine.saveCurrentState() }
+                            .buttonStyle(.bordered).font(.caption)
+                        Button("0") { engine.offsetY = 0; engine.saveCurrentState() }
+                            .buttonStyle(.bordered).font(.caption)
+                        Button("+1") { engine.offsetY = min(20, engine.offsetY + 1); engine.saveCurrentState() }
+                            .buttonStyle(.bordered).font(.caption)
+                    }
                 }
 
                 Section("Chế độ chạy & Dừng") {
@@ -795,15 +895,15 @@ struct SettingsSheet: View {
                     }
                 }
 
-                Section("Độ trễ riêng từng điểm (sau điểm trước)") {
+                Section("Từng điểm chạm & Độ trễ (sau điểm trước)") {
                     ForEach($engine.points) { $pt in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text("Điểm \(pt.number)")
                                     .font(.headline)
                                 Spacer()
-                                Text("Tâm: (\(Int(pt.x)), \(Int(pt.y)))")
-                                    .font(.caption)
+                                Text("(\(Int(pt.x)), \(Int(pt.y)))")
+                                    .font(.caption.monospaced())
                                     .foregroundColor(.secondary)
                                 if engine.points.count > 1 {
                                     Button(role: .destructive) {
@@ -816,9 +916,9 @@ struct SettingsSheet: View {
                                 }
                             }
 
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 Button("−50") {
-                                    pt.delayMs = max(20, pt.delayMs - 50)
+                                    pt.delayMs = max(60, pt.delayMs - 50)
                                     engine.saveCurrentState()
                                 }
                                 .buttonStyle(.bordered)
@@ -829,7 +929,7 @@ struct SettingsSheet: View {
                                     .textFieldStyle(.roundedBorder)
                                     .multilineTextAlignment(.center)
                                 Text("ms")
-                                    .font(.subheadline)
+                                    .font(.caption)
 
                                 Button("+50") {
                                     pt.delayMs = min(60000, pt.delayMs + 50)
@@ -837,6 +937,20 @@ struct SettingsSheet: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .font(.caption)
+                            }
+
+                            HStack(spacing: 6) {
+                                Text("Nhích 1px:")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Button("←") { pt.x = max(0, pt.x - 1); engine.saveCurrentState() }
+                                    .buttonStyle(.bordered).font(.caption)
+                                Button("→") { pt.x += 1; engine.saveCurrentState() }
+                                    .buttonStyle(.bordered).font(.caption)
+                                Button("↑") { pt.y = max(0, pt.y - 1); engine.saveCurrentState() }
+                                    .buttonStyle(.bordered).font(.caption)
+                                Button("↓") { pt.y += 1; engine.saveCurrentState() }
+                                    .buttonStyle(.bordered).font(.caption)
                             }
                         }
                         .padding(.vertical, 4)
