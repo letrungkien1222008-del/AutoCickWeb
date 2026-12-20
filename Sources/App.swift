@@ -19,6 +19,13 @@ enum StopMode: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum TapEngineMode: String, Codable, CaseIterable, Identifiable {
+    case lite = "Siêu nhẹ"
+    case full = "Tương thích"
+
+    var id: String { rawValue }
+}
+
 struct ClickPoint: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var number: Int
@@ -59,6 +66,7 @@ final class AutoClickEngine: ObservableObject {
     @Published var barCollapsed: Bool = false
     @Published var barPosition: CGPoint = CGPoint(x: 38, y: 260)
 
+    @Published var tapMode: TapEngineMode = .lite
     @Published var adBlockEnabled: Bool = true
     @Published var isScreenDimmed: Bool = false
 
@@ -89,6 +97,7 @@ final class AutoClickEngine: ObservableObject {
     private let slotsKey = "AutoClickWeb.SavedSlots.v7"
     private let currentStateKey = "AutoClickWeb.CurrentState.v7"
     private let adBlockKey = "AutoClickWeb.AdBlockEnabled.v7"
+    private let tapModeKey = "AutoClickWeb.TapMode.v10"
 
     static let adBlockRulesJSON = """
     [
@@ -108,9 +117,9 @@ final class AutoClickEngine: ObservableObject {
 
     static let injectedJS = """
     (function() {
-      if (window.__autoClickReadyV9) return 'ALREADY';
-      window.__autoClickReadyV9 = true;
-      window.__tapSeqV9 = 1;
+      if (window.__autoClickReadyV10) return 'ALREADY';
+      window.__autoClickReadyV10 = true;
+      window.__tapSeqV10 = 1;
 
       let cachedIframe = null;
       let cachedInfo = null;
@@ -215,7 +224,7 @@ final class AutoClickEngine: ObservableObject {
         return { x: x / scale + ox, y: y / scale + oy };
       }
 
-      function fireClick(rawX, rawY, isTop, debug) {
+      function fireClick(rawX, rawY, isTop, debug, fullMode) {
         const pt = toViewportCoords(rawX, rawY, isTop);
         const vx = pt.x;
         const vy = pt.y;
@@ -231,93 +240,96 @@ final class AutoClickEngine: ObservableObject {
           const dy = vy - info.cy;
           const ix = info.hw + info.inv[0]*dx + info.inv[2]*dy;
           const iy = info.hh + info.inv[1]*dx + info.inv[3]*dy;
-          try {
-            el.contentWindow.postMessage({
-              type: '__AUTO_CLICK_V9__',
-              x: ix,
-              y: iy,
-              debug: !!debug
-            }, '*');
-          } catch (e) {}
+          el.contentWindow.postMessage({
+            type: '__AUTO_CLICK_V10__',
+            x: ix,
+            y: iy,
+            d: debug ? 1 : 0,
+            f: fullMode ? 1 : 0
+          }, '*');
           return debug ? ('IFRAME (' + Math.round(ix) + ',' + Math.round(iy) + ')') : 'OK';
         }
 
         if (debug && !isTop) showRipple(vx, vy, 'rgba(0, 200, 255, 0.95)');
 
-        const pid = (window.__tapSeqV9 = (window.__tapSeqV9 % 9000) + 1);
-        const downOpts = {
-          bubbles: true,
-          cancelable: true,
-          view: window,
-          clientX: vx,
-          clientY: vy,
-          button: 0,
-          buttons: 1
-        };
+        const pid = (window.__tapSeqV10 = (window.__tapSeqV10 % 9000) + 1);
 
-        try {
-          el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, downOpts, {
-            pointerId: pid,
-            pointerType: 'touch',
-            isPrimary: true
-          })));
-        } catch (e) {}
+        if (!fullMode) {
+          // Chế độ Siêu nhẹ: chỉ bắn 3 sự kiện gọn nhất, không Object.assign / new Touch
+          el.dispatchEvent(new PointerEvent('pointerdown', {
+            bubbles: true, cancelable: true, view: window,
+            clientX: vx, clientY: vy, button: 0, buttons: 1,
+            pointerId: pid, pointerType: 'touch', isPrimary: true
+          }));
+          setTimeout(function() {
+            el.dispatchEvent(new PointerEvent('pointerup', {
+              bubbles: true, cancelable: true, view: window,
+              clientX: vx, clientY: vy, button: 0, buttons: 0,
+              pointerId: pid, pointerType: 'touch', isPrimary: true
+            }));
+            el.dispatchEvent(new MouseEvent('click', {
+              bubbles: true, cancelable: true, view: window,
+              clientX: vx, clientY: vy, button: 0, buttons: 0
+            }));
+          }, 35);
+          return debug ? ('LITE:' + el.tagName) : 'OK';
+        }
 
-        el.dispatchEvent(new MouseEvent('mousedown', downOpts));
-
+        // Chế độ Tương thích tối đa (có đủ Mouse + Touch)
+        el.dispatchEvent(new PointerEvent('pointerdown', {
+          bubbles: true, cancelable: true, view: window,
+          clientX: vx, clientY: vy, button: 0, buttons: 1,
+          pointerId: pid, pointerType: 'touch', isPrimary: true
+        }));
+        el.dispatchEvent(new MouseEvent('mousedown', {
+          bubbles: true, cancelable: true, view: window,
+          clientX: vx, clientY: vy, button: 0, buttons: 1
+        }));
         let touchObj = null;
         try {
           touchObj = new Touch({
-            identifier: pid,
-            target: el,
-            clientX: vx,
-            clientY: vy,
-            pageX: vx + window.scrollX,
-            pageY: vy + window.scrollY
+            identifier: pid, target: el, clientX: vx, clientY: vy,
+            pageX: vx + window.scrollX, pageY: vy + window.scrollY
           });
           el.dispatchEvent(new TouchEvent('touchstart', {
-            bubbles: true,
-            cancelable: true,
-            touches: [touchObj],
-            targetTouches: [touchObj],
-            changedTouches: [touchObj]
+            bubbles: true, cancelable: true,
+            touches: [touchObj], targetTouches: [touchObj], changedTouches: [touchObj]
           }));
         } catch (e) {}
 
         setTimeout(function() {
-          const upOpts = Object.assign({}, downOpts, { buttons: 0 });
           if (touchObj) {
             try {
               el.dispatchEvent(new TouchEvent('touchend', {
-                bubbles: true,
-                cancelable: true,
-                touches: [],
-                targetTouches: [],
-                changedTouches: [touchObj]
+                bubbles: true, cancelable: true,
+                touches: [], targetTouches: [], changedTouches: [touchObj]
               }));
             } catch (e) {}
           }
-          try {
-            el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, upOpts, {
-              pointerId: pid,
-              pointerType: 'touch',
-              isPrimary: true
-            })));
-          } catch (e) {}
-          el.dispatchEvent(new MouseEvent('mouseup', upOpts));
-          el.dispatchEvent(new MouseEvent('click', upOpts));
+          el.dispatchEvent(new PointerEvent('pointerup', {
+            bubbles: true, cancelable: true, view: window,
+            clientX: vx, clientY: vy, button: 0, buttons: 0,
+            pointerId: pid, pointerType: 'touch', isPrimary: true
+          }));
+          el.dispatchEvent(new MouseEvent('mouseup', {
+            bubbles: true, cancelable: true, view: window,
+            clientX: vx, clientY: vy, button: 0, buttons: 0
+          }));
+          el.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, view: window,
+            clientX: vx, clientY: vy, button: 0, buttons: 0
+          }));
         }, 35);
-
-        return debug ? ('HIT:' + el.tagName + ' (' + Math.round(vx) + ',' + Math.round(vy) + ')') : 'OK';
+        return debug ? ('FULL:' + el.tagName) : 'OK';
       }
 
-      window.__triggerAutoClick = function(x, y, debug) {
-        return fireClick(x, y, true, debug);
+      window.__triggerAutoClick = function(x, y, debug, fullMode) {
+        return fireClick(x, y, true, !!debug, !!fullMode);
       };
 
       window.addEventListener('message', function(e) {
-        if (e.data && e.data.type === '__AUTO_CLICK_V9__') {
-          fireClick(e.data.x, e.data.y, false, e.data.debug);
+        if (e.data && e.data.type === '__AUTO_CLICK_V10__') {
+          fireClick(e.data.x, e.data.y, false, e.data.d === 1, e.data.f === 1);
         }
       });
       return 'OK';
@@ -339,11 +351,19 @@ final class AutoClickEngine: ObservableObject {
         if UserDefaults.standard.object(forKey: adBlockKey) != nil {
             self.adBlockEnabled = UserDefaults.standard.bool(forKey: adBlockKey)
         }
+        if let rawMode = UserDefaults.standard.string(forKey: tapModeKey),
+           let mode = TapEngineMode(rawValue: rawMode) {
+            self.tapMode = mode
+        }
 
         loadSlots()
         loadCurrentState()
         setupContentBlocker()
         loadURL(urlText)
+    }
+
+    func saveTapMode() {
+        UserDefaults.standard.set(tapMode.rawValue, forKey: tapModeKey)
     }
 
     func setupContentBlocker() {
@@ -397,8 +417,9 @@ final class AutoClickEngine: ObservableObject {
         let ty = point.y + CGFloat(offsetY)
         let sx = String(format: "%.2f", tx)
         let sy = String(format: "%.2f", ty)
-        let dbg = showTapDebug ? "true" : "false"
-        let js = "window.__triggerAutoClick&&window.__triggerAutoClick(\(sx),\(sy),\(dbg))"
+        let dbg = showTapDebug ? "1" : "0"
+        let full = tapMode == .full ? "1" : "0"
+        let js = "window.__triggerAutoClick&&window.__triggerAutoClick(\(sx),\(sy),\(dbg),\(full))"
         if showTapDebug {
             webView.evaluateJavaScript(js) { [weak self] result, error in
                 guard let self = self, self.showTapDebug else { return }
@@ -506,16 +527,15 @@ final class AutoClickEngine: ObservableObject {
             self.internalClicksDone += 1
             self.currentIndex += 1
 
-            if self.stopMode == .clickCount || self.internalClicksDone % 5 == 0 {
+            // Ở chế độ Vô hạn: KHÔNG vẽ lại SwiftUI trong lúc chạy để chống khựng tuyệt đối
+            if self.stopMode == .clickCount {
                 self.totalClicksDone = self.internalClicksDone
-            }
-
-            if self.stopMode == .clickCount && self.internalClicksDone >= max(1, self.maxClicks) {
-                self.stopAutoClick()
-                self.showToast("Đã bấm đủ \(self.internalClicksDone) lần")
-                return
-            }
-            if self.stopMode == .timer, let end = self.endTime, Date() >= end {
+                if self.internalClicksDone >= max(1, self.maxClicks) {
+                    self.stopAutoClick()
+                    self.showToast("Đã bấm đủ \(self.internalClicksDone) lần")
+                    return
+                }
+            } else if self.stopMode == .timer, let end = self.endTime, Date() >= end {
                 self.stopAutoClick()
                 self.showToast("Đã hết giờ hẹn")
                 return
@@ -767,15 +787,9 @@ struct ContentView: View {
                                 .font(.title2)
                                 .foregroundColor(.white.opacity(0.35))
                             if engine.isRunning {
-                                if engine.stopMode == .timer {
-                                    Text("Đang chạy • Còn \(engine.formattedTime(engine.remainingSeconds))")
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(.white.opacity(0.45))
-                                } else {
-                                    Text("Đang chạy • \(engine.totalClicksDone) lần")
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(.white.opacity(0.45))
-                                }
+                                Text("Đang chạy auto click")
+                                    .font(.caption)
+                                    .foregroundColor(.white.opacity(0.45))
                             } else {
                                 Text("Đang tạm dừng")
                                     .font(.caption)
@@ -832,10 +846,6 @@ struct ContentView: View {
                         Text("\(engine.totalClicksDone)/\(engine.maxClicks)")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .foregroundColor(.orange)
-                    } else {
-                        Text("\(engine.totalClicksDone)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(.green)
                     }
                 }
 
@@ -929,6 +939,16 @@ struct SettingsSheet: View {
         NavigationStack {
             Form {
                 Section("Tối ưu máy & mạng (không chạy ngầm)") {
+                    Picker("Chế độ chạm", selection: $engine.tapMode) {
+                        ForEach(TapEngineMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: engine.tapMode) { _ in
+                        engine.saveTapMode()
+                    }
+
                     Toggle("Chặn quảng cáo & tracking web", isOn: $engine.adBlockEnabled)
                         .onChange(of: engine.adBlockEnabled) { _ in
                             engine.applyAdBlockSetting()
